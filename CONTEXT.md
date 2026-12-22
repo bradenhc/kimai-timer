@@ -23,8 +23,8 @@ _Avoid_: Current interval, open interval, active task
 A period of work on one Project, with both a start and an end. It may lie in the
 future, such as planned leave recorded on a Project made for it. Intervals
 should not Overlap one another or the Session, whatever their Projects: `kt`
-refuses to create an Overlap where it can, and warns where it cannot rather
-than lose time.\
+refuses to create an Overlap where it can, and warns where it cannot rather than
+lose time.\
 _Avoid_: Time entry, timesheet, record
 
 **Overlap**:\
