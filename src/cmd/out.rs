@@ -6,10 +6,10 @@
 //! records and the fact that the session ended impossible to observe separately.
 
 use anyhow::Result;
-use chrono::Local;
 use clap::Parser;
 use colored::Colorize;
 
+use crate::cmd::{local, project_name, warn_overlaps};
 use crate::store::Store;
 
 /// Arguments for the `kt out` subcommand (none currently required).
@@ -28,20 +28,17 @@ impl CommandOut {
             return Ok(());
         }
 
-        let interval = store.close_session()?;
-
-        let name = store
-            .project(&interval.project_id)
-            .map_or_else(|| String::from("<unknown>"), |p| p.name.to_string());
-
-        let fmt = "%Y-%m-%d %H:%M:%S";
-        let local_start = interval.start.with_timezone(&Local).format(fmt);
-        let local_end = interval.end.with_timezone(&Local).format(fmt);
+        let closed = store.close_session()?;
+        let interval = &closed.interval;
 
         println!(
-            "Punched out of {}: {local_start} - {local_end}",
-            name.green()
+            "Punched out of {}: {} - {}",
+            project_name(store, &interval.project_id).green(),
+            local(interval.start),
+            local(interval.end)
         );
+
+        warn_overlaps(store, &closed.overlaps);
 
         Ok(())
     }

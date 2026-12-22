@@ -12,6 +12,15 @@ and this project adheres to
 
 - `kt add` reports the exact duration of the interval it added, instead of
   rounding it. Rounding now happens only in `kt log`.
+- `kt add` refuses an interval that overlaps another interval, of any project,
+  or the open session up to now, so `kt log` never counts the same time twice.
+  Planned time in the future can still be added while punched in.
+- `kt in` and `kt switch` refuse to punch in while now falls inside a recorded
+  interval, writing nothing and leaving any open session open.
+- `kt out`, and the punch out of a switch, still record the session exactly as
+  punched, but warn when it ran into a recorded interval.
+- Every refusal and warning lists each overlapping interval with its project,
+  start, and end in local time.
 
 ### Fixed
 

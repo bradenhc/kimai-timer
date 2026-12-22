@@ -16,12 +16,13 @@
 mod event;
 mod fs;
 mod interval;
+mod overlap;
 mod project;
 
 use std::path::PathBuf;
 
 use anyhow::{Result, anyhow, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 
 use crate::time_ext::DateTimeExt;
 
@@ -30,6 +31,7 @@ use event::{Envelope, Event};
 
 pub(crate) use fs::StoreRoot;
 pub(crate) use interval::{Interval, RoundingMode, TimeDuration};
+pub(crate) use overlap::OverlapError;
 pub(crate) use project::{Project, ProjectId, ProjectName, ProjectSet};
 
 /// The name of the log file inside the store directory.
@@ -131,15 +133,32 @@ impl Store {
     /// Opens a session on a project, closing any session already open.
     ///
     /// Both events are written in a single append, so a switch between projects cannot be observed
-    /// or interrupted half-done. Returns the interval that closing the previous session produced,
-    /// if there was one.
+    /// or interrupted half-done. Returns what closing the previous session produced, if there was
+    /// one.
     ///
-    pub(crate) fn open_session(&mut self, id: ProjectId) -> Result<Option<Interval>> {
+    /// Fails with an [`OverlapError`], writing nothing, when an Interval contains now. An Interval
+    /// wholly in the past that the open session ran into does not block the punch; it is reported
+    /// in the returned [`ClosedSession`] instead.
+    ///
+    pub(crate) fn open_session(&mut self, id: ProjectId) -> Result<Option<ClosedSession>> {
         if self.project(&id).is_none() {
             bail!("no project with ID {id}");
         }
 
         let at = Utc::now().truncate_to_second();
+
+        // Times are whole seconds, so the one second starting now Overlaps exactly the intervals
+        // that contain now.
+        let intervals = self.overlapping(at, at + Duration::seconds(1));
+        if !intervals.is_empty() {
+            return Err(OverlapError {
+                intervals,
+                session: None,
+            }
+            .into());
+        }
+
+        let overlaps = self.session_overlaps(at);
         let closing = self.state.session.is_some();
 
         let mut events = Vec::new();
@@ -150,29 +169,34 @@ impl Store {
 
         self.commit(events)?;
 
-        Ok(if closing {
-            self.state.intervals.last().cloned()
-        } else {
-            None
-        })
+        if !closing {
+            return Ok(None);
+        }
+
+        // The just-opened session is not an interval, so the closed one is still the last.
+        let interval = self.last_closed()?;
+
+        Ok(Some(ClosedSession { interval, overlaps }))
     }
 
-    /// Closes the open session, recording the interval it produced.
+    /// Closes the open session, recording the interval it produced exactly as punched.
     ///
-    pub(crate) fn close_session(&mut self) -> Result<Interval> {
+    /// Never refuses on an Overlap, so time actually worked is never lost; any Intervals the
+    /// session ran into are reported in the returned [`ClosedSession`].
+    ///
+    pub(crate) fn close_session(&mut self) -> Result<ClosedSession> {
         if self.state.session.is_none() {
             bail!("no current session");
         }
 
-        self.commit(vec![Event::SessionClosed {
-            at: Utc::now().truncate_to_second(),
-        }])?;
+        let at = Utc::now().truncate_to_second();
+        let overlaps = self.session_overlaps(at);
 
-        self.state
-            .intervals
-            .last()
-            .cloned()
-            .ok_or_else(|| anyhow!("stopping the session did not produce an interval"))
+        self.commit(vec![Event::SessionClosed { at }])?;
+
+        let interval = self.last_closed()?;
+
+        Ok(ClosedSession { interval, overlaps })
     }
 
     /// Records a completed interval directly, without opening a session.
@@ -191,6 +215,20 @@ impl Store {
             bail!("interval end must be after its start");
         }
 
+        // The open session has only run until now, so planned time after now never Overlaps it.
+        let now = Utc::now().truncate_to_second();
+        let intervals = self.overlapping(start, end);
+        let session = self
+            .state
+            .session
+            .as_ref()
+            .filter(|s| overlap::overlaps(s.start, now, start, end))
+            .cloned();
+
+        if !intervals.is_empty() || session.is_some() {
+            return Err(OverlapError { intervals, session }.into());
+        }
+
         self.commit(vec![Event::IntervalCreated {
             project_id: id,
             start,
@@ -201,6 +239,40 @@ impl Store {
             .intervals
             .last()
             .ok_or_else(|| anyhow!("newly added interval is missing from the store"))
+    }
+
+    /// Returns every recorded Interval that Overlaps `[start, end)`, sorted by start.
+    ///
+    fn overlapping(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<Interval> {
+        let mut found: Vec<Interval> = self
+            .state
+            .intervals
+            .iter()
+            .filter(|i| overlap::overlaps(i.start, i.end, start, end))
+            .cloned()
+            .collect();
+        found.sort_by_key(|i| i.start);
+        found
+    }
+
+    /// Returns the interval that closing a session just recorded.
+    ///
+    fn last_closed(&self) -> Result<Interval> {
+        self.state
+            .intervals
+            .last()
+            .cloned()
+            .ok_or_else(|| anyhow!("closing the session did not produce an interval"))
+    }
+
+    /// Returns every recorded Interval the open session Overlaps if it closes at `at`.
+    ///
+    fn session_overlaps(&self, at: DateTime<Utc>) -> Vec<Interval> {
+        self.state
+            .session
+            .as_ref()
+            .map(|s| self.overlapping(s.start, at))
+            .unwrap_or_default()
     }
 
     /// Appends events to the log and folds them into the projection.
@@ -294,6 +366,17 @@ impl State {
 
         Ok(())
     }
+}
+
+/// What closing a session produced.
+///
+#[derive(Clone, Debug)]
+pub(crate) struct ClosedSession {
+    /// The interval recorded, exactly as punched.
+    pub(crate) interval: Interval,
+
+    /// Every Interval the session ran into, sorted by start. Empty when there was no Overlap.
+    pub(crate) overlaps: Vec<Interval>,
 }
 
 /// The single period of work currently open on a project.
@@ -413,7 +496,7 @@ mod tests {
         assert!(store.open_session(id.clone()).unwrap().is_none());
         assert_eq!(store.session().unwrap().project_id, id);
 
-        let interval = store.close_session().unwrap();
+        let interval = store.close_session().unwrap().interval;
 
         assert_eq!(interval.project_id, id);
         assert!(store.session().is_none());
@@ -439,7 +522,7 @@ mod tests {
         store.open_session(alpha.clone()).unwrap();
         let closed = store.open_session(beta.clone()).unwrap();
 
-        assert_eq!(closed.unwrap().project_id, alpha);
+        assert_eq!(closed.unwrap().interval.project_id, alpha);
         assert_eq!(store.session().unwrap().project_id, beta);
 
         // The stop and the start are adjacent in the log because they were written as one batch.
@@ -483,6 +566,329 @@ mod tests {
 
         assert!(store.add_interval(id.clone(), start, start).is_err());
         assert_eq!(store.intervals(), []);
+    }
+
+    /// Returns a raw `ProjectCreated` log line.
+    fn project_line(event_id: &str, project_id: &str, name: &str) -> String {
+        format!(
+            r#"{{"v":1,"id":"{event_id}","ts":1000,"event":{{"type":"ProjectCreated","data":{{"project_id":"{project_id}","name":"{name}"}}}}}}"#
+        )
+    }
+
+    /// Returns a raw `IntervalCreated` log line.
+    fn interval_line(
+        event_id: &str,
+        project_id: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> String {
+        format!(
+            r#"{{"v":1,"id":"{event_id}","ts":1000,"event":{{"type":"IntervalCreated","data":{{"project_id":"{project_id}","start":{},"end":{}}}}}}}"#,
+            start.timestamp(),
+            end.timestamp()
+        )
+    }
+
+    /// Returns a raw `SessionOpened` log line.
+    fn session_line(event_id: &str, project_id: &str, at: DateTime<Utc>) -> String {
+        format!(
+            r#"{{"v":1,"id":"{event_id}","ts":1000,"event":{{"type":"SessionOpened","data":{{"project_id":"{project_id}","at":{}}}}}}}"#,
+            at.timestamp()
+        )
+    }
+
+    /// Seeds owned log lines.
+    fn seed_owned(dir: &Path, lines: &[String]) {
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        seed(dir, &refs);
+    }
+
+    /// Returns the IDs of the intervals carried by an overlap rejection.
+    fn rejected_ids(result: Result<impl Sized>) -> Vec<String> {
+        let Err(err) = result else {
+            panic!("expected an overlap rejection")
+        };
+        let overlap = err
+            .downcast_ref::<OverlapError>()
+            .expect("expected an OverlapError");
+        overlap.intervals.iter().map(|i| i.id.to_string()).collect()
+    }
+
+    fn id_of(store: &Store, name: &str) -> ProjectId {
+        store.projects().get_by_name(name).unwrap().id.clone()
+    }
+
+    fn ids(intervals: &[Interval]) -> Vec<String> {
+        intervals.iter().map(|i| i.id.to_string()).collect()
+    }
+
+    #[test]
+    fn add_interval_overlapping_an_interval_is_rejected_and_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let now = Utc::now().truncate_to_second();
+        let at = |secs: i64| now + chrono::Duration::seconds(secs);
+        seed_owned(
+            dir.path(),
+            &[
+                project_line("e-a", "p1", "alpha"),
+                interval_line("e-i", "p1", at(-7200), at(-3600)),
+            ],
+        );
+        let before = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        let mut store = store_in(&dir);
+        let alpha = id_of(&store, "alpha");
+
+        let result = store.add_interval(alpha, at(-5400), at(-1800));
+
+        assert_eq!(rejected_ids(result), ["e-i"]);
+        assert_eq!(store.intervals().len(), 1);
+        let after = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert_eq!(before, after, "a rejected add must write nothing");
+    }
+
+    #[test]
+    fn add_interval_overlapping_the_session_up_to_now_is_rejected() {
+        let dir = tempdir().unwrap();
+        let now = Utc::now().truncate_to_second();
+        let at = |secs: i64| now + chrono::Duration::seconds(secs);
+        seed_owned(
+            dir.path(),
+            &[
+                project_line("e-a", "p1", "alpha"),
+                session_line("e-s", "p1", at(-3600)),
+            ],
+        );
+        let before = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        let mut store = store_in(&dir);
+        let alpha = id_of(&store, "alpha");
+
+        let err = store.add_interval(alpha, at(-1800), at(-600)).unwrap_err();
+
+        let overlap = err.downcast_ref::<OverlapError>().unwrap();
+        assert_eq!(overlap.intervals, []);
+        assert_eq!(overlap.session.as_ref().unwrap().start, at(-3600));
+        assert_eq!(store.intervals(), []);
+        let after = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert_eq!(before, after, "a rejected add must write nothing");
+    }
+
+    #[test]
+    fn add_interval_in_the_future_is_accepted_while_a_session_is_open() {
+        let dir = tempdir().unwrap();
+        let now = Utc::now().truncate_to_second();
+        let at = |secs: i64| now + chrono::Duration::seconds(secs);
+        seed_owned(
+            dir.path(),
+            &[
+                project_line("e-a", "p1", "alpha"),
+                session_line("e-s", "p1", at(-3600)),
+            ],
+        );
+        let mut store = store_in(&dir);
+        let alpha = id_of(&store, "alpha");
+
+        store.add_interval(alpha, at(3600), at(7200)).unwrap();
+
+        assert_eq!(store.intervals().len(), 1);
+        assert!(store.session().is_some());
+    }
+
+    #[test]
+    fn add_interval_touching_an_interval_on_either_side_is_accepted() {
+        let dir = tempdir().unwrap();
+        let now = Utc::now().truncate_to_second();
+        let at = |secs: i64| now + chrono::Duration::seconds(secs);
+        seed_owned(
+            dir.path(),
+            &[
+                project_line("e-a", "p1", "alpha"),
+                interval_line("e-i", "p1", at(-7200), at(-3600)),
+            ],
+        );
+        let mut store = store_in(&dir);
+        let alpha = id_of(&store, "alpha");
+
+        store
+            .add_interval(alpha.clone(), at(-10800), at(-7200))
+            .unwrap();
+        store.add_interval(alpha, at(-3600), at(-1800)).unwrap();
+
+        assert_eq!(store.intervals().len(), 3);
+    }
+
+    #[test]
+    fn add_interval_reports_every_overlap_in_start_order_whatever_the_project() {
+        let dir = tempdir().unwrap();
+        let now = Utc::now().truncate_to_second();
+        let at = |secs: i64| now + chrono::Duration::seconds(secs);
+        seed_owned(
+            dir.path(),
+            &[
+                project_line("e-a", "p1", "alpha"),
+                project_line("e-b", "p2", "beta"),
+                // Recorded out of start order, on the same, another and an unknown project.
+                interval_line("e-late", "ghost", at(-3000), at(-2400)),
+                interval_line("e-early", "p1", at(-9000), at(-7000)),
+                interval_line("e-mid", "p2", at(-6000), at(-5000)),
+                interval_line("e-clear", "p2", at(-1200), at(-600)),
+            ],
+        );
+        let mut store = store_in(&dir);
+        let alpha = id_of(&store, "alpha");
+
+        let result = store.add_interval(alpha, at(-8000), at(-2700));
+
+        assert_eq!(rejected_ids(result), ["e-early", "e-mid", "e-late"]);
+        assert_eq!(store.intervals().len(), 4);
+    }
+
+    #[test]
+    fn open_session_inside_an_interval_is_rejected() {
+        let dir = tempdir().unwrap();
+        let now = Utc::now().truncate_to_second();
+        let at = |secs: i64| now + chrono::Duration::seconds(secs);
+        seed_owned(
+            dir.path(),
+            &[
+                project_line("e-a", "p1", "alpha"),
+                interval_line("e-i", "p1", at(-3600), at(3600)),
+            ],
+        );
+        let mut store = store_in(&dir);
+        let alpha = id_of(&store, "alpha");
+
+        assert_eq!(rejected_ids(store.open_session(alpha)), ["e-i"]);
+        assert!(store.session().is_none());
+    }
+
+    #[test]
+    fn rejected_switch_writes_nothing_and_leaves_the_old_session_open() {
+        let dir = tempdir().unwrap();
+        let now = Utc::now().truncate_to_second();
+        let at = |secs: i64| now + chrono::Duration::seconds(secs);
+        seed_owned(
+            dir.path(),
+            &[
+                project_line("e-a", "p1", "alpha"),
+                project_line("e-b", "p2", "beta"),
+                session_line("e-s", "p1", at(-7200)),
+                interval_line("e-i", "p2", at(1800), at(3600)),
+            ],
+        );
+        // Hand-seed an interval containing now: the API would refuse it against the session.
+        let mut lines = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        lines.push_str(&interval_line("e-now", "ghost", at(-60), at(60)));
+        lines.push('\n');
+        std::fs::write(dir.path().join(FILE_NAME), &lines).unwrap();
+        let mut store = store_in(&dir);
+        let beta = id_of(&store, "beta");
+
+        assert_eq!(rejected_ids(store.open_session(beta)), ["e-now"]);
+        assert_eq!(store.session().unwrap().project_id, id_of(&store, "alpha"));
+        let after = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert_eq!(lines, after, "a rejected switch must write nothing");
+    }
+
+    #[test]
+    fn open_session_is_accepted_at_an_interval_end_and_before_a_future_interval() {
+        // The punch reads the clock itself, so retry until it lands in the same second the interval
+        // was seeded to end at; otherwise the boundary would not really have been tested.
+        for _ in 0..5 {
+            let dir = tempdir().unwrap();
+            let now = Utc::now().truncate_to_second();
+            let at = |secs: i64| now + chrono::Duration::seconds(secs);
+            seed_owned(
+                dir.path(),
+                &[
+                    project_line("e-a", "p1", "alpha"),
+                    interval_line("e-past", "p1", at(-3600), now),
+                    interval_line("e-future", "p1", at(3600), at(7200)),
+                ],
+            );
+            let mut store = store_in(&dir);
+            let alpha = id_of(&store, "alpha");
+
+            let closed = store.open_session(alpha).unwrap();
+
+            if store.session().unwrap().start == now {
+                assert!(closed.is_none());
+                return;
+            }
+        }
+        panic!("the clock ticked during every attempt");
+    }
+
+    #[test]
+    fn close_session_records_as_punched_and_reports_intervals_it_ran_into() {
+        let dir = tempdir().unwrap();
+        let now = Utc::now().truncate_to_second();
+        let at = |secs: i64| now + chrono::Duration::seconds(secs);
+        seed_owned(
+            dir.path(),
+            &[
+                project_line("e-a", "p1", "alpha"),
+                session_line("e-s", "p1", at(-7200)),
+                // Added before the session began, as planned time; the session then ran into it.
+                interval_line("e-i", "p1", at(-3600), at(-1800)),
+                interval_line("e-future", "p1", at(1800), at(3600)),
+            ],
+        );
+        let mut store = store_in(&dir);
+
+        let closed = store.close_session().unwrap();
+
+        assert_eq!(closed.interval.id.to_string(), "e-s");
+        assert_eq!(closed.interval.start, at(-7200));
+        assert_eq!(ids(&closed.overlaps), ["e-i"]);
+        assert_eq!(
+            store.intervals().len(),
+            3,
+            "the punch is recorded regardless"
+        );
+        assert!(store.session().is_none());
+    }
+
+    #[test]
+    fn accepted_switch_reports_intervals_the_closed_session_ran_into() {
+        let dir = tempdir().unwrap();
+        let now = Utc::now().truncate_to_second();
+        let at = |secs: i64| now + chrono::Duration::seconds(secs);
+        seed_owned(
+            dir.path(),
+            &[
+                project_line("e-a", "p1", "alpha"),
+                project_line("e-b", "p2", "beta"),
+                session_line("e-s", "p1", at(-7200)),
+                interval_line("e-i", "p2", at(-3600), at(-1800)),
+            ],
+        );
+        let mut store = store_in(&dir);
+        let beta = id_of(&store, "beta");
+
+        let closed = store.open_session(beta.clone()).unwrap().unwrap();
+
+        assert_eq!(closed.interval.id.to_string(), "e-s");
+        assert_eq!(ids(&closed.overlaps), ["e-i"]);
+        assert_eq!(store.session().unwrap().project_id, beta);
+    }
+
+    #[test]
+    fn log_seeded_with_an_overlap_still_opens_with_every_interval() {
+        let dir = tempdir().unwrap();
+        let now = Utc::now().truncate_to_second();
+        let at = |secs: i64| now + chrono::Duration::seconds(secs);
+        seed_owned(
+            dir.path(),
+            &[
+                project_line("e-a", "p1", "alpha"),
+                interval_line("e-1", "p1", at(-7200), at(-3600)),
+                interval_line("e-2", "p1", at(-5400), at(-1800)),
+            ],
+        );
+
+        let store = store_in(&dir);
+
+        assert_eq!(ids(store.intervals()), ["e-1", "e-2"]);
     }
 
     #[test]

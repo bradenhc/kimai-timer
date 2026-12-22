@@ -12,7 +12,11 @@ use clap::Parser;
 use colored::Colorize;
 use simsearch::SimSearch;
 
-use crate::store::{ProjectId, Store};
+use crate::cmd::{explain_overlap, project_name, warn_overlaps};
+use crate::store::{ClosedSession, ProjectId, Store};
+
+/// What a Punch In refused for an Overlap tells the user to do while a session is open.
+const OPEN_SESSION_HINT: &str = "Punch out with `kt out`, then correct the interval.";
 
 /// Arguments for the `kt in` subcommand.
 ///
@@ -58,7 +62,7 @@ impl CommandIn {
         let id = last.id.clone();
         let name = last.name.to_string();
 
-        store.open_session(id)?;
+        Self::open(store, id)?;
 
         println!("Punched in to {}", name.green());
 
@@ -80,9 +84,10 @@ impl CommandIn {
             );
         };
 
-        if let Some(closed) = store.open_session(id)? {
-            let previous = Self::name_of(store, &closed.project_id);
+        if let Some(closed) = Self::open(store, id)? {
+            let previous = project_name(store, &closed.interval.project_id);
             println!("Punched out of {}", previous.bold());
+            warn_overlaps(store, &closed.overlaps);
         }
 
         println!("Punched in to {}", name.green());
@@ -90,19 +95,22 @@ impl CommandIn {
         Ok(())
     }
 
+    /// Opens a session, explaining a refusal for an Overlap.
+    ///
+    fn open(store: &mut Store, id: ProjectId) -> Result<Option<ClosedSession>> {
+        let hint = store.session().is_some().then_some(OPEN_SESSION_HINT);
+
+        match store.open_session(id) {
+            Ok(closed) => Ok(closed),
+            Err(e) => Err(explain_overlap(store, e, "cannot punch in", hint)),
+        }
+    }
+
     /// Returns the name of the project currently being worked, if a session is open.
     ///
     fn current_name(store: &Store) -> Option<String> {
         let session = store.session()?;
-        Some(Self::name_of(store, &session.project_id))
-    }
-
-    /// Resolves a project name for display, degrading rather than failing on an unknown reference.
-    ///
-    fn name_of(store: &Store, id: &ProjectId) -> String {
-        store
-            .project(id)
-            .map_or_else(|| String::from("<unknown>"), |p| p.name.to_string())
+        Some(project_name(store, &session.project_id))
     }
 
     /// Builds a "similar projects" hint for an unrecognized name.

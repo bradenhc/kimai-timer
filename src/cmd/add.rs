@@ -13,6 +13,7 @@ use clap::Parser;
 use colored::Colorize;
 use inquire::{DateSelect, Select};
 
+use crate::cmd::explain_overlap;
 use crate::store::{Project, Store};
 
 /// Arguments for the `kt add` subcommand.
@@ -103,7 +104,10 @@ impl CommandAdd {
         }
 
         // Recorded times are never rounded (ADR-0002), so neither is the duration reported here.
-        let duration = store.add_interval(project_id, start, stop)?.duration();
+        let duration = match store.add_interval(project_id, start, stop) {
+            Ok(interval) => interval.duration(),
+            Err(e) => return Err(explain_overlap(store, e, "cannot add interval", None)),
+        };
 
         println!(
             "Added interval for {}: {start_time} -> {stop_time} ({:02}:{:02})",
