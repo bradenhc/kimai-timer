@@ -2066,7 +2066,7 @@ mod tests {
         store.create_activity("acme/website/dev").unwrap();
         store.create_activity("acme/app/qa").unwrap();
         let dev = id_of(&store, "dev");
-        let (now, at) = clock();
+        let (_, at) = clock();
 
         // Track some time first, so the Last Local Activity is `dev`.
         store.open_session(dev.clone()).unwrap();
@@ -2098,7 +2098,7 @@ mod tests {
 
         // Time already on it stays.
         assert_eq!(store.intervals().len(), 1);
-        assert!(store.intervals()[0].end <= now);
+        assert!(store.intervals()[0].end <= Utc::now());
     }
 
     #[test]
