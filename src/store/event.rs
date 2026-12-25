@@ -278,9 +278,9 @@ pub(crate) enum Event {
         start: DateTime<Utc>,
     },
 
-    /// The open Local Session was discarded without making a Local Interval.
+    /// The open Local Session was Deleted without making a Local Interval.
     SessionDeleted {
-        /// The Local Session discarded.
+        /// The Local Session Deleted.
         session_id: SessionId,
     },
 
@@ -392,7 +392,7 @@ pub(crate) fn read_all(path: &Path) -> Result<LogContents> {
 
             // A truncated final line is what a crash mid-append leaves behind. Report the offset so
             // the next write can drop it. The same damage anywhere else means the file was
-            // corrupted rather than interrupted, and silently discarding history would be worse
+            // corrupted rather than interrupted, and silently dropping history would be worse
             // than refusing to run.
             Err(e) => {
                 if i == last_index {

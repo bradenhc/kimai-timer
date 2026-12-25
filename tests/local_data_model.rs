@@ -682,7 +682,7 @@ fn rename_of_a_missing_element_is_skipped_on_replay_with_a_warning() {
 }
 
 #[test]
-fn archiving_a_customer_hides_its_activities_until_listed_with_all() {
+fn archiving_a_customer_archives_its_activities_until_listed_with_all() {
     let dir = tempdir().unwrap();
     for path in ["acme/website/dev", "acme/app/qa", "globex/app/dev"] {
         kt(&dir, &["new", path]).success();
@@ -690,7 +690,7 @@ fn archiving_a_customer_hides_its_activities_until_listed_with_all() {
 
     assert_eq!(
         stdout(&dir, &["archive", "--customer", "acme"]),
-        "Archived customer acme (2 activities hidden)\n"
+        "Archived customer acme (2 activities archived)\n"
     );
 
     assert_eq!(stdout(&dir, &["list"]), "  globex/app/dev\n");
@@ -724,14 +724,14 @@ fn unarchiving_a_project_brings_back_only_children_not_archived_themselves() {
     );
     assert_eq!(
         stdout(&dir, &["archive", "--project", "website"]),
-        "Archived project acme/website (2 activities hidden)\n"
+        "Archived project acme/website (2 activities archived)\n"
     );
     assert!(stdout(&dir, &["list"]).starts_with("No activities"));
 
     // Archived elements are still reachable by Partial Path for unarchive.
     assert_eq!(
         stdout(&dir, &["unarchive", "--project", "website"]),
-        "Unarchived project acme/website (2 activities restored)\n"
+        "Unarchived project acme/website (2 activities unarchived)\n"
     );
     assert_eq!(
         stdout(&dir, &["list"]),
@@ -1048,7 +1048,7 @@ fn amend_needs_a_selector_and_something_to_change() {
 }
 
 #[test]
-fn delete_with_yes_removes_an_interval_or_discards_the_session() {
+fn delete_with_yes_deletes_an_interval_or_the_session() {
     let dir = tempdir().unwrap();
     kt(&dir, &["new", "acme/website/dev"]).success();
     add(&dir, "dev", "09:00", "10:00");
@@ -1068,7 +1068,11 @@ fn delete_with_yes_removes_an_interval_or_discards_the_session() {
 
     kt(&dir, &["in", "dev"]).success();
     let out = stdout(&dir, &["delete", "--at", "now", "-y"]);
-    assert!(out.contains("discarded session"), "{out}");
+    assert!(
+        out.starts_with("Deleted session acme/website/dev "),
+        "{out}"
+    );
+    assert!(!out.contains("discard"), "{out}");
     assert_eq!(stdout(&dir, &["list"]), "  acme/website/dev\n");
     let raw = stdout(&dir, &["log", "--days", "2", "--raw"]);
     assert_eq!(raw.lines().count(), 1, "{raw}");

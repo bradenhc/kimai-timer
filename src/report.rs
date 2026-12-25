@@ -541,7 +541,7 @@ mod tests {
 
         assert_eq!(report.row(&p), None);
         assert!(report.is_empty());
-        // They are still records, so they are listed rather than hidden.
+        // They are still records, so they are listed rather than left out.
         assert_eq!(report.intervals().len(), 2);
     }
 

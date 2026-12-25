@@ -114,9 +114,9 @@ It is refused if a sibling already has that name, but changing only the case of
 a name is fine.
 
 Customers, projects and activities are never deleted, but when work is finished
-you can hide it with `kt archive`, which takes the same targets as `kt rename`.
-Archiving a customer or project hides everything beneath it too, and `kt` prints
-how many activities it hid:
+you can archive it with `kt archive`, which takes the same targets as
+`kt rename`. Archiving a customer or project archives everything beneath it too,
+and `kt` prints how many activities it archived:
 
 ```sh
 kt archive --customer acme
@@ -168,10 +168,12 @@ and (for an interval) end, starting from the current values. It prints the
 period before and after. It refuses an end for the open session (punch out with
 `kt out` instead), a change that would overlap other recorded time, and moving
 time onto an archived activity. Time already on an archived activity can still
-have its start or end corrected. `kt delete` shows the period and asks before
-deleting it; `-y` (`--yes`) skips the question, and without a terminal to ask on
-it is required. Deleting the open session discards it without recording any
-time. If a moment falls inside two overlapping periods, `--at` lists both so you
+have its start or end corrected. Like `kt add`, `kt amend` refuses dates and
+times in the future unless you pass `-f` (`--future`); a value already in the
+future, such as planned leave, can always be kept. `kt delete` shows the period
+and asks before deleting it; `-y` (`--yes`) skips the question, and without a
+terminal to ask on it is required. Deleting the open session records no time for
+it. If a moment falls inside two overlapping periods, `--at` lists both so you
 can pick a moment only one of them contains. Without a terminal, both commands
 need `--at`. `kt in` always resumes the last activity as corrected.
 

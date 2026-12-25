@@ -121,8 +121,8 @@ fn describe_period(store: &Store, period: &Period) -> String {
 /// Lists periods of work one per line, in order of start, each with its Activity Path, start and
 /// end in local time. The open session, if given, is listed as running until now.
 ///
-/// Every period is named precisely, because until intervals can be corrected with `kt` the only
-/// way to fix an Overlap is to find it in the event log by hand.
+/// Every period is named precisely, so the user can find each one to fix the Overlap with
+/// `kt amend` or `kt delete`.
 ///
 fn describe_periods(store: &Store, intervals: &[Interval], session: Option<&Session>) -> String {
     let mut periods: Vec<(DateTime<Utc>, String)> = intervals

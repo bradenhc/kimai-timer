@@ -494,7 +494,7 @@ impl Store {
         }])
     }
 
-    /// Discards the open Local Session without making a Local Interval.
+    /// Deletes the open Local Session without making a Local Interval.
     ///
     pub(crate) fn delete_session(&mut self) -> Result<()> {
         let Some(session) = &self.state.session else {
@@ -515,7 +515,7 @@ impl Store {
         }])
     }
 
-    /// Archives an element, hiding it and everything beneath it going forward.
+    /// Archives an element and everything beneath it going forward.
     ///
     /// Sets only the element's own flag. An element already archived itself is left as it is,
     /// writing no Event. Refused if it would archive the open Local Session's Local Activity.
@@ -941,7 +941,7 @@ pub(crate) struct StatusChange {
     /// Whether the element's own flag changed; `false` when it was already in that state.
     pub(crate) changed: bool,
 
-    /// How many Local Activities were hidden or restored, the element itself included.
+    /// How many Local Activities were archived or unarchived, the element itself included.
     pub(crate) activities: usize,
 }
 
@@ -1209,7 +1209,7 @@ impl State {
         Ok(())
     }
 
-    /// Discards the open Local Session, or says why it cannot: it is not open.
+    /// Deletes the open Local Session, or says why it cannot: it is not open.
     ///
     fn delete_session(&mut self, id: &SessionId) -> Result<(), String> {
         if self.session.take_if(|s| s.id == *id).is_none() {
@@ -1838,7 +1838,7 @@ mod tests {
     }
 
     #[test]
-    fn archiving_a_customer_hides_its_activities_from_listing_and_partial_paths() {
+    fn archiving_a_customer_leaves_its_activities_out_of_listing_and_partial_paths() {
         let dir = tempdir().unwrap();
         let mut store = store_in(&dir);
         store.create_activity("acme/website/dev").unwrap();
@@ -2816,7 +2816,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_removes_an_interval_or_discards_the_session_for_good() {
+    fn deleting_an_interval_or_the_session_is_final() {
         let dir = tempdir().unwrap();
         let (_, at) = clock();
         let mut lines = acme_website(&[("a1", "dev")]);

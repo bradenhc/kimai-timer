@@ -103,10 +103,10 @@ pub(crate) enum Command {
     /// Correct an interval or the open session
     Amend(cmd::CommandAmend),
 
-    /// Hide an activity, project or customer going forward
+    /// Archive an activity, project or customer going forward
     Archive(cmd::CommandArchive),
 
-    /// Delete an interval or discard the open session
+    /// Delete an interval or the open session
     Delete(cmd::CommandDelete),
 
     /// List every activity by its full path

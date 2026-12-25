@@ -1,11 +1,11 @@
 // Copyright (c) 2026 Braden Hitchcock - MIT License (see LICENSE file for details)
 
-//! Implements the `kt delete` subcommand for removing a Local Interval or discarding the open
-//! Local Session.
+//! Implements the `kt delete` subcommand for deleting a Local Interval or the open Local
+//! Session.
 //!
 //! The period is chosen by a [`Selector`], shown, and deleted once the user confirms. `--yes` skips
 //! the confirmation; without it and without a terminal to ask on, the command refuses, so a script
-//! never hangs and never deletes by surprise. Discarding the Local Session makes no Local Interval.
+//! never hangs and never deletes by surprise. Deleting the Local Session makes no Local Interval.
 //! A delete is final.
 
 use std::io::IsTerminal;
@@ -55,7 +55,7 @@ impl CommandDelete {
         match &period {
             Period::Session(_) => {
                 store.delete_session()?;
-                println!("Deleted {shown} (discarded session)");
+                println!("Deleted session {shown}");
             }
             Period::Interval(interval) => {
                 store.delete_interval(&interval.id)?;

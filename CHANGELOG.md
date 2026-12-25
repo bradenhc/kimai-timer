@@ -27,20 +27,20 @@ and this project adheres to
 - `kt rename` renames an activity, or a project or customer with `--project` or
   `--customer`, and prints its old and new full path. Recorded time follows the
   new name. A new name that a sibling already has is refused.
-- `kt archive` and `kt unarchive` hide and restore an activity, or a project or
-  customer with `--project` or `--customer`, together with everything beneath
-  it. Archived activities are left out of `kt list` and of partial paths, and
-  can't be punched in to or have time added. `kt list -a/--all` shows them,
-  tagged `(archived)`. Archived time stays in every report, and unarchiving
-  returns each child to its own state.
+- `kt archive` and `kt unarchive` archive and unarchive an activity, or a
+  project or customer with `--project` or `--customer`, together with everything
+  beneath it. Archived activities are left out of `kt list` and of partial
+  paths, and can't be punched in to or have time added. `kt list -a/--all` shows
+  them, tagged `(archived)`. Archived time stays in every report, and
+  unarchiving returns each child to its own state.
 - `kt amend` corrects the activity, start or end of an interval, or the activity
   or start of the session you are punched in to, and prints it before and after.
-  `kt delete` deletes an interval or discards the open session after asking
-  (`-y/--yes` skips the question). Both choose the period from a picker listing
-  the open session, then today's intervals newest first (`-w`, `-p` or `-d N`
-  widen it as in `kt log`), or with `--at <YYYY-MM-DDTHH:MM|HH:MM|now|last>`.
-  `kt amend` with no field flags asks for each field, starting from its current
-  value.
+  `kt delete` deletes an interval or the open session after asking (`-y/--yes`
+  skips the question). Both choose the period from a picker listing the open
+  session, then today's intervals newest first (`-w`, `-p` or `-d N` widen it as
+  in `kt log`), or with `--at <YYYY-MM-DDTHH:MM|HH:MM|now|last>`. `kt amend`
+  with no field flags asks for each field, starting from its current value. Like
+  `kt add`, `kt amend` refuses the future unless passed `-f/--future`.
 
 ### Changed
 
@@ -54,9 +54,7 @@ and this project adheres to
 - `kt` writes a new version of the event log. Time on an activity the log does
   not know is still reported, under `<unknown>/<unknown>/<unknown>`.
 - `kt add` takes `--start-date`, `--start-time`, `--end-date` and `--end-time`.
-  The `--stop-date` and `--stop-time` flags are gone. Without an activity path,
-  `kt add` asks you to pick an activity.
-
+  Without an activity path, `kt add` asks you to pick an activity.
 - `kt add` reports the exact duration of the interval it added, instead of
   rounding it. Rounding now happens only in `kt log`.
 - `kt add` refuses an interval that overlaps another interval, of any project,
@@ -83,6 +81,8 @@ and this project adheres to
 - Event logs written by 0.5.0 and earlier, which recorded flat projects, are no
   longer read or migrated. `kt` skips their events with one warning: move
   `events.jsonl` aside to start a fresh log.
+- The `--stop-date` and `--stop-time` flags of `kt add` are gone: use
+  `--end-date` and `--end-time`.
 
 ## [0.5.0] - 2026-09-03
 
