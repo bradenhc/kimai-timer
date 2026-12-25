@@ -482,3 +482,94 @@ fn add_leaves_the_last_activity_unchanged() {
     );
     assert_eq!(stdout(&dir, &["in"]), "Punched in to acme/website/qa\n");
 }
+
+#[test]
+fn rename_prints_old_and_new_paths_and_past_time_follows() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["new", "acme/website/qa"]).success();
+    add(&dir, "dev", "09:00", "10:00");
+
+    assert_eq!(
+        stdout(&dir, &["rename", "--customer", "acme", "Globex"]),
+        "Renamed customer acme -> Globex\n"
+    );
+    assert_eq!(
+        stdout(&dir, &["rename", "--project", "website", "app"]),
+        "Renamed project Globex/website -> Globex/app\n"
+    );
+    assert_eq!(
+        stdout(&dir, &["rename", "app/dev", "develop"]),
+        "Renamed activity Globex/app/dev -> Globex/app/develop\n"
+    );
+
+    assert_eq!(
+        stdout(&dir, &["list"]),
+        "  Globex/app/develop\n  Globex/app/qa\n"
+    );
+    let log = stdout(&dir, &["log", "--days", "2", "--raw"]);
+    assert!(log.contains("Globex/app/develop"), "{log}");
+    assert!(!log.contains("acme"), "{log}");
+}
+
+#[test]
+fn rename_refuses_a_sibling_collision_but_allows_a_case_change() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/Dev"]).success();
+    kt(&dir, &["new", "acme/website/qa"]).success();
+    let before = log_lines(&dir);
+
+    let err = failure(&dir, &["rename", "qa", "dev"]);
+    assert!(err.contains("'acme/website/Dev' already exists"), "{err}");
+    assert_eq!(log_lines(&dir), before);
+
+    assert_eq!(
+        stdout(&dir, &["rename", "Dev", "dev"]),
+        "Renamed activity acme/website/Dev -> acme/website/dev\n"
+    );
+}
+
+#[test]
+fn rename_refuses_a_path_as_the_new_name() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    let before = log_lines(&dir);
+
+    let err = failure(&dir, &["rename", "dev", "a/b"]);
+
+    assert!(err.contains("single segment"), "{err}");
+    assert_eq!(log_lines(&dir), before);
+}
+
+#[test]
+fn rename_needs_exactly_one_target() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+
+    let err = failure(&dir, &["rename", "develop"]);
+    assert!(err.contains("name what to rename"), "{err}");
+
+    let err = failure(&dir, &["rename", "dev", "--project", "website", "app"]);
+    assert!(err.contains("only one"), "{err}");
+}
+
+#[test]
+fn rename_of_a_missing_element_is_skipped_on_replay_with_a_warning() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    let mut log = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+    log.push_str(
+        r#"{"v":2,"id":"r1","ts":1000,"event":{"type":"ActivityRenamed","data":{"activity_id":"ghost","name":"qa"}}}"#,
+    );
+    log.push('\n');
+    std::fs::write(dir.path().join("events.jsonl"), log).unwrap();
+
+    let out = kt(&dir, &["list"]).success();
+    let printed = printed(&out);
+
+    assert!(
+        printed.contains("skipping event at line 4: it renames an unknown activity"),
+        "{printed}"
+    );
+    assert!(printed.contains("  acme/website/dev\n"), "{printed}");
+}

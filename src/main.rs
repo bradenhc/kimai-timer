@@ -120,6 +120,9 @@ pub(crate) enum Command {
     #[clap(visible_alias = "o")]
     Out(cmd::CommandOut),
 
+    /// Rename an activity, project or customer
+    Rename(cmd::CommandRename),
+
     /// Switch between the current and last activity
     #[clap(visible_alias = "s")]
     Switch(cmd::CommandSwitch),
@@ -158,6 +161,7 @@ fn run_main() -> Result<()> {
         Command::In(cmd) => cmd.execute(&mut store),
         Command::New(cmd) => cmd.execute(&mut store),
         Command::Out(cmd) => cmd.execute(&mut store),
+        Command::Rename(cmd) => cmd.execute(&mut store),
         Command::Switch(cmd) => cmd.execute(&mut store),
     }
 }

@@ -94,6 +94,19 @@ it easy to bounce between two activities.
 `kt list` prints every activity path, marking the one you are punched in to with
 `*` and the last one with `-`.
 
+To fix or update a name, use `kt rename`. It renames an activity by default, or
+a project or customer with `--project` or `--customer`, and prints the old and
+new full path. All of its recorded time follows the new name:
+
+```sh
+kt rename dev develop
+kt rename --customer acme Globex
+```
+
+The new name is a single name, never a path, so a rename never moves anything.
+It is refused if a sibling already has that name, but changing only the case of
+a name is fine.
+
 To record work after the fact, use `kt add`. It prompts for anything you leave
 out, including the activity:
 

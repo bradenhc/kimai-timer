@@ -58,6 +58,18 @@ pub(crate) enum Element {
     Activity(ActivityId),
 }
 
+impl Element {
+    /// Returns what kind of element this is.
+    ///
+    pub(crate) fn kind(&self) -> Kind {
+        match self {
+            Self::Customer(_) => Kind::Customer,
+            Self::Project(_) => Kind::Project,
+            Self::Activity(_) => Kind::Activity,
+        }
+    }
+}
+
 /// A Local Customer.
 ///
 #[derive(Clone, Debug)]
@@ -133,6 +145,46 @@ impl Hierarchy {
         }
         self.activities.insert(a.id.clone(), a);
         true
+    }
+
+    /// Gives a known element a new name, returning `false` and changing nothing if it is unknown.
+    ///
+    pub(crate) fn rename(&mut self, element: &Element, name: Name) -> bool {
+        let slot = match element {
+            Element::Customer(id) => self.customers.get_mut(id).map(|c| &mut c.name),
+            Element::Project(id) => self.projects.get_mut(id).map(|p| &mut p.name),
+            Element::Activity(id) => self.activities.get_mut(id).map(|a| &mut a.name),
+        };
+        let Some(slot) = slot else {
+            return false;
+        };
+        *slot = name;
+        true
+    }
+
+    /// Returns every other element with the same parent as `element` named `name`, ignoring case,
+    /// or nothing if `element` is unknown.
+    ///
+    pub(crate) fn siblings_named(&self, element: &Element, name: &str) -> Vec<Element> {
+        match element {
+            Element::Customer(id) => self
+                .customers_named(name)
+                .filter(|c| c.id != *id)
+                .map(|c| Element::Customer(c.id.clone()))
+                .collect(),
+            Element::Project(id) => self.projects.get(id).map_or_else(Vec::new, |p| {
+                self.projects_named(&p.customer_id, name)
+                    .filter(|s| s.id != *id)
+                    .map(|s| Element::Project(s.id.clone()))
+                    .collect()
+            }),
+            Element::Activity(id) => self.activities.get(id).map_or_else(Vec::new, |a| {
+                self.activities_named(&a.project_id, name)
+                    .filter(|s| s.id != *id)
+                    .map(|s| Element::Activity(s.id.clone()))
+                    .collect()
+            }),
+        }
     }
 
     /// Returns the Local Activity with this ID, if known.

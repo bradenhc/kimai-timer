@@ -181,6 +181,33 @@ pub(crate) enum Event {
         name: Name,
     },
 
+    /// A Local Customer was renamed.
+    CustomerRenamed {
+        /// The Local Customer renamed.
+        customer_id: CustomerId,
+
+        /// Its new name.
+        name: Name,
+    },
+
+    /// A Local Project was renamed.
+    ProjectRenamed {
+        /// The Local Project renamed.
+        project_id: ProjectId,
+
+        /// Its new name.
+        name: Name,
+    },
+
+    /// A Local Activity was renamed.
+    ActivityRenamed {
+        /// The Local Activity renamed.
+        activity_id: ActivityId,
+
+        /// Its new name.
+        name: Name,
+    },
+
     /// A Local Session was opened on a Local Activity (Punch In).
     SessionOpened {
         /// The Local Activity being worked on.

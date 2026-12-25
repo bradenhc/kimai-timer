@@ -11,8 +11,9 @@
 //!
 //! Rules split between the two paths. Writes enforce every rule: valid names, unique names among
 //! siblings, no Overlap. Replay applies only structural ones, so a damaged or merged log still
-//! loads: it skips, with a warning, an element created under an unknown parent, a second
-//! `SessionOpened` while one is open, and a close of a Local Session that is not open. It never
+//! loads: it skips, with a warning, an element created under an unknown parent, a rename of an
+//! unknown element, a second `SessionOpened` while one is open, and a close of a Local Session
+//! that is not open. It never
 //! drops time: a period on an unknown Local Activity is kept and reported under a placeholder
 //! path. Names that collide after replay are kept, and lookups report them as ambiguous.
 
@@ -107,6 +108,37 @@ impl Store {
         self.create(path, Kind::Activity)
     }
 
+    /// Gives an element a new name, keeping its ID, so all of its past time follows it.
+    ///
+    /// The new name is a single segment, so a rename never moves an element. It is refused if a
+    /// sibling already has it, ignoring case and archived siblings included, so a rename never
+    /// merges two elements; changing only the case of the element's own name is allowed.
+    ///
+    pub(crate) fn rename(&mut self, element: &Element, name: &str) -> Result<()> {
+        let name = Name::new(name)?;
+
+        let h = &self.state.hierarchy;
+        if h.names(element).is_none() {
+            bail!("cannot rename an unknown {}", element.kind());
+        }
+        if let Some(sibling) = h.siblings_named(element, name.as_str()).first() {
+            bail!(
+                "cannot rename {} '{}' to '{name}': '{}' already exists",
+                element.kind(),
+                h.path(element),
+                h.path(sibling)
+            );
+        }
+
+        let event = match element.clone() {
+            Element::Customer(customer_id) => Event::CustomerRenamed { customer_id, name },
+            Element::Project(project_id) => Event::ProjectRenamed { project_id, name },
+            Element::Activity(activity_id) => Event::ActivityRenamed { activity_id, name },
+        };
+
+        self.commit(vec![event])
+    }
+
     /// Resolves a full or Partial Path to the one element of `kind` it names.
     ///
     /// The path's segments must match the trailing segments of the element's full path, ignoring
@@ -173,10 +205,6 @@ impl Store {
     /// Returns the full path of an element, or a placeholder path when the Event Log does not
     /// know it.
     ///
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by rename and archive (#38, #39)")
-    )]
     pub(crate) fn path(&self, element: &Element) -> String {
         self.state.hierarchy.path(element)
     }
@@ -605,10 +633,6 @@ pub(crate) enum Archived {
     Exclude,
 
     /// Archived elements match too: for `rename`, `archive` and `unarchive`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by rename and archive (#38, #39)")
-    )]
     Include,
 }
 
@@ -730,6 +754,18 @@ impl State {
                 }
             }
 
+            Event::CustomerRenamed { customer_id, name } => {
+                self.rename(&Element::Customer(customer_id), name)?;
+            }
+
+            Event::ProjectRenamed { project_id, name } => {
+                self.rename(&Element::Project(project_id), name)?;
+            }
+
+            Event::ActivityRenamed { activity_id, name } => {
+                self.rename(&Element::Activity(activity_id), name)?;
+            }
+
             Event::SessionOpened { activity_id, at } => {
                 if self.session.is_some() {
                     return Err("a session is already open".into());
@@ -773,6 +809,18 @@ impl State {
         }
 
         Ok(())
+    }
+
+    /// Renames a known element, or says why it cannot: a rename of an unknown element is skipped.
+    ///
+    /// A name that collides with a sibling is kept, like a create that collides on replay.
+    ///
+    fn rename(&mut self, element: &Element, name: Name) -> Result<(), String> {
+        if self.hierarchy.rename(element, name) {
+            Ok(())
+        } else {
+            Err(format!("it renames an unknown {}", element.kind()))
+        }
     }
 }
 
@@ -1312,6 +1360,78 @@ mod tests {
         }
     }
 
+    // --- Renaming -------------------------------------------------------------------------------
+
+    #[test]
+    fn renaming_an_activity_keeps_its_id_and_survives_reopen() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        let dev = id_of(&store, "dev");
+
+        store
+            .rename(&Element::Activity(dev.clone()), "develop")
+            .unwrap();
+
+        assert_eq!(store.activity_path(&dev), "acme/website/develop");
+        assert_eq!(
+            event_types(dir.path()).last().map(String::as_str),
+            Some("ActivityRenamed")
+        );
+        let reopened = store_in(&dir);
+        assert_eq!(paths(&reopened), ["acme/website/develop"]);
+        assert_eq!(id_of(&reopened, "develop"), dev);
+    }
+
+    #[test]
+    fn a_rename_colliding_with_a_sibling_is_refused_and_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        store.create_activity("acme/website/qa").unwrap();
+        store.create_activity("globex/app/ops").unwrap();
+        let before = event_types(dir.path()).len();
+
+        let qa = Element::Activity(id_of(&store, "qa"));
+        let err = store.rename(&qa, "DEV").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "cannot rename activity 'acme/website/qa' to 'DEV': 'acme/website/dev' already exists"
+        );
+
+        let website = store
+            .resolve("website", Kind::Project, Archived::Include)
+            .unwrap();
+        let globex = store
+            .resolve("globex", Kind::Customer, Archived::Include)
+            .unwrap();
+        store.create_project("acme/app").unwrap();
+        let before_projects = event_types(dir.path()).len();
+        assert!(store.rename(&website, "App").is_err());
+        assert!(store.rename(&globex, "acme").is_err());
+
+        assert_eq!(event_types(dir.path()).len(), before_projects);
+        assert_eq!(before + 1, before_projects);
+    }
+
+    #[test]
+    fn a_rename_may_reuse_a_name_from_another_parent_or_change_only_case() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        store.create_activity("acme/app/qa").unwrap();
+
+        let qa = Element::Activity(id_of(&store, "qa"));
+        store.rename(&qa, "dev").unwrap();
+        assert_eq!(store.path(&qa), "acme/app/dev");
+
+        let website = store
+            .resolve("website", Kind::Project, Archived::Include)
+            .unwrap();
+        store.rename(&website, "WebSite").unwrap();
+        assert_eq!(store.path(&website), "acme/WebSite");
+    }
+
     // --- Tracking time --------------------------------------------------------------------------
 
     #[test]
@@ -1777,6 +1897,32 @@ mod tests {
 
         // A sibling that collides on replay still blocks a new one with that name.
         assert!(store.create_activity("acme/website/dev").is_err());
+    }
+
+    #[test]
+    fn a_rename_of_a_missing_element_is_skipped() {
+        let dir = tempdir().unwrap();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(line(
+            "r1",
+            "ActivityRenamed",
+            r#"{"activity_id":"ghost","name":"qa"}"#,
+        ));
+        lines.push(line(
+            "r2",
+            "CustomerRenamed",
+            r#"{"customer_id":"ghost","name":"globex"}"#,
+        ));
+        lines.push(line(
+            "r3",
+            "ProjectRenamed",
+            r#"{"project_id":"p1","name":"app"}"#,
+        ));
+        seed(dir.path(), &lines);
+
+        let store = store_in(&dir);
+
+        assert_eq!(paths(&store), ["acme/app/dev"]);
     }
 
     #[test]

@@ -6,6 +6,9 @@
 //! what several commands share when describing an Overlap to the user: a write the store refused
 //! ([`OverlapError`]) or a closed session that ran into recorded time. Each period is named by its
 //! Activity Path (or a placeholder path), start and end in local time, listed in order of start.
+//!
+//! It also holds [`Target`], the flags that switch a command's target from a Local Activity to a
+//! Local Project or Local Customer, for the commands that act on any kind of element.
 
 mod add;
 mod r#in;
@@ -13,6 +16,7 @@ mod list;
 mod log;
 mod new;
 mod out;
+mod rename;
 mod switch;
 
 pub(crate) use add::CommandAdd;
@@ -21,14 +25,16 @@ pub(crate) use list::CommandList;
 pub(crate) use log::CommandLog;
 pub(crate) use new::CommandNew;
 pub(crate) use out::CommandOut;
+pub(crate) use rename::CommandRename;
 pub(crate) use switch::CommandSwitch;
 
 use std::fmt::Write;
 
-use anyhow::Error;
+use anyhow::{Error, Result, bail};
 use chrono::{DateTime, Local, Utc};
+use clap::Args;
 
-use crate::store::{Interval, OverlapError, Session, Store};
+use crate::store::{Archived, Element, Interval, Kind, OverlapError, Session, Store};
 
 /// The format used to show a recorded time in local time.
 const LOCAL_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
@@ -39,6 +45,54 @@ fn local(at: DateTime<Utc>) -> String {
     at.with_timezone(&Local)
         .format(LOCAL_TIME_FORMAT)
         .to_string()
+}
+
+/// The flags that switch a command's target from a Local Activity to a Local Project or Local
+/// Customer.
+///
+/// A bare path, which the command reads as its own positional argument, is always a Local
+/// Activity. Each flag takes a full or Partial Path matched within its kind.
+///
+#[derive(Debug, Args)]
+pub(crate) struct Target {
+    /// Target a Local Project, by its full path (customer/project) or a Partial Path.
+    #[arg(long, value_name = "PATH", conflicts_with = "customer")]
+    project: Option<String>,
+
+    /// Target a Local Customer, by its name.
+    #[arg(long, value_name = "NAME")]
+    customer: Option<String>,
+}
+
+impl Target {
+    /// Resolves the one element named by the bare `path` or by one of the flags.
+    ///
+    /// `verb` names the command in the error given when no target, or more than one, is named.
+    ///
+    pub(crate) fn resolve(
+        &self,
+        path: Option<&str>,
+        store: &Store,
+        archived: Archived,
+        verb: &str,
+    ) -> Result<Element> {
+        let (path, kind) = match (path, &self.project, &self.customer) {
+            (Some(path), None, None) => (path, Kind::Activity),
+            (None, Some(path), None) => (path.as_str(), Kind::Project),
+            (None, None, Some(name)) => (name.as_str(), Kind::Customer),
+            (None, None, None) => {
+                bail!(
+                    "name what to {verb}: an Activity Path, --project <path> or --customer <name>"
+                )
+            }
+            _ => bail!(
+                "name only one thing to {verb}: an Activity Path, --project <path> or \
+                 --customer <name>"
+            ),
+        };
+
+        store.resolve(path, kind, archived)
+    }
 }
 
 /// Lists periods of work one per line, in order of start, each with its Activity Path, start and
