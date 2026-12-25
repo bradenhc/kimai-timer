@@ -440,7 +440,8 @@ impl Store {
     ///
     /// Moving it onto a different Local Activity is refused if that one is archived; changing only
     /// the start or end of an Interval already on an archived Local Activity is allowed. Fails with
-    /// an [`OverlapError`], writing nothing, if the amended Interval would Overlap another period.
+    /// an [`OverlapError`], writing nothing, if a new start or end would make it Overlap another
+    /// period; moving it to another Local Activity alone is never checked.
     ///
     pub(crate) fn amend_interval(
         &mut self,
@@ -471,8 +472,9 @@ impl Store {
     /// Amends the open Local Session: replaces its Local Activity and start, leaving it open.
     ///
     /// Refused if the start is in the future or if it moves onto a different, archived Local
-    /// Activity. Fails with an [`OverlapError`], writing nothing, if the Local Session would then
-    /// Overlap a Local Interval up to now.
+    /// Activity. Fails with an [`OverlapError`], writing nothing, if a new start would make the
+    /// Local Session Overlap a Local Interval up to now; moving it to another Local Activity alone
+    /// is never checked.
     ///
     pub(crate) fn amend_session(
         &mut self,
@@ -490,13 +492,16 @@ impl Store {
         if start > now {
             bail!("the session cannot start in the future");
         }
-        let intervals = self.overlapping(start, now.max(start + Duration::seconds(1)));
-        if !intervals.is_empty() {
-            return Err(OverlapError {
-                intervals,
-                session: None,
+        // Moving it to another Local Activity alone creates no new Overlap.
+        if session.start != start {
+            let intervals = self.overlapping(start, now.max(start + Duration::seconds(1)));
+            if !intervals.is_empty() {
+                return Err(OverlapError {
+                    intervals,
+                    session: None,
+                }
+                .into());
             }
-            .into());
         }
 
         self.commit(vec![Event::SessionAmended {
@@ -2842,6 +2847,23 @@ mod tests {
                 .amend_interval(&i.id, qa.clone(), i.start, i.end)
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn moving_the_session_without_changing_its_start_never_checks_it() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev"), ("a2", "qa")]);
+        // Planned time added while punched in that the session has since run into.
+        lines.push(opened_line("s1", "a1", at(-3600)));
+        lines.push(interval_line("i1", "a1", at(-1800), at(1800)));
+        seed(dir.path(), &lines);
+        let mut store = store_in(&dir);
+        let qa = id_of(&store, "qa");
+
+        store.amend_session(qa.clone(), at(-3600)).unwrap();
+
+        assert_eq!(store.session().unwrap().activity_id, qa);
     }
 
     #[test]
