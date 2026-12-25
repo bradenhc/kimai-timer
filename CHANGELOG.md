@@ -23,7 +23,8 @@ and this project adheres to
   just that element.
 - `kt in` and `kt add` accept the end of an activity path, such as `website/dev`
   or `dev`, when exactly one activity matches. An ambiguous path lists every
-  full path it matches, and an unknown one suggests similar full paths.
+  full path it matches, and an unknown one suggests similar full paths, or says
+  it is archived when only an archived activity matches.
 - `kt rename` renames an activity, or a project or customer with `--project` or
   `--customer`, and prints its old and new full path. Recorded time follows the
   new name. A new name that a sibling already has is refused.

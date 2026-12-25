@@ -156,28 +156,40 @@ impl Store {
     /// case, so its last segment is always the name of an element of `kind`. There is no prefix
     /// or fuzzy matching. `archived` says whether archived elements may match.
     ///
-    /// Fails with a [`ResolveError`]: not found (with similar full paths of `kind` as
-    /// suggestions), or ambiguous (listing the full path of every match), which includes names
+    /// Fails with a [`ResolveError`]: not found (naming the archived elements it would match
+    /// otherwise, or else with similar full paths of `kind` as suggestions), or ambiguous (listing the full path of every match), which includes names
     /// that collided in a merged log.
     ///
     pub(crate) fn resolve(&self, path: &str, kind: Kind, archived: Archived) -> Result<Element> {
         let h = &self.state.hierarchy;
         let segments: Vec<&str> = path.split(SEPARATOR).collect();
 
-        let mut matches: Vec<Element> = h
+        let (mut matches, excluded): (Vec<Element>, Vec<Element>) = h
             .elements(kind)
             .into_iter()
-            .filter(|e| archived.admits(h.is_archived(e)))
             .filter(|e| h.names(e).is_some_and(|names| ends_with(&names, &segments)))
-            .collect();
+            .partition(|e| archived.admits(h.is_archived(e)));
 
         match matches.len() {
             1 => Ok(matches.remove(0)),
+
+            0 if !excluded.is_empty() => {
+                let mut paths: Vec<String> = excluded.iter().map(|e| h.path(e)).collect();
+                sort_ignoring_case(&mut paths);
+                Err(ResolveError::NotFound {
+                    kind,
+                    path: path.to_string(),
+                    suggestions: Vec::new(),
+                    archived: paths,
+                }
+                .into())
+            }
 
             0 => Err(ResolveError::NotFound {
                 kind,
                 path: path.to_string(),
                 suggestions: self.suggestions(path, kind, archived),
+                archived: Vec::new(),
             }
             .into()),
 
@@ -959,6 +971,10 @@ pub(crate) enum ResolveError {
 
         /// Full paths similar to it, for a "did you mean" hint.
         suggestions: Vec<String>,
+
+        /// The full paths of the archived elements it would match if archived elements were
+        /// admitted, sorted ignoring case. When there are any, there are no suggestions.
+        archived: Vec<String>,
     },
 
     /// More than one element matched the path.
@@ -981,9 +997,22 @@ impl Display for ResolveError {
                 kind,
                 path,
                 suggestions,
+                archived,
             } => {
                 write!(f, "no {kind} matches '{path}'")?;
-                if !suggestions.is_empty() {
+                if !archived.is_empty() {
+                    let (verb, them) = if archived.len() == 1 {
+                        ("is", "it")
+                    } else {
+                        ("are", "them")
+                    };
+                    write!(
+                        f,
+                        ": {} {verb} archived (see `kt list --all`, or `kt unarchive` {them} \
+                         first)",
+                        archived.join(", ")
+                    )?;
+                } else if !suggestions.is_empty() {
                     write!(f, ": did you mean {}?", suggestions.join(", "))?;
                 }
                 Ok(())

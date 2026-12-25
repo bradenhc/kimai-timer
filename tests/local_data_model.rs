@@ -808,6 +808,23 @@ fn no_new_time_or_elements_land_beneath_an_archived_element() {
 }
 
 #[test]
+fn a_path_that_only_an_archived_element_matches_says_so() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["archive", "--project", "website"]).success();
+
+    let err = failure(&dir, &["in", "dev"]);
+    assert!(
+        err.contains(
+            "no activity matches 'dev': acme/website/dev is archived (see `kt list --all`, \
+             or `kt unarchive` it first)"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("did you mean"), "{err}");
+}
+
+#[test]
 fn switch_back_to_an_archived_last_activity_is_refused() {
     let dir = tempdir().unwrap();
     kt(&dir, &["new", "acme/website/dev"]).success();
