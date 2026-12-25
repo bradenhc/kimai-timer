@@ -57,9 +57,9 @@ fn add(dir: &TempDir, path: &str, start: &str, end: &str) {
             &day,
             "--start-time",
             start,
-            "--stop-date",
+            "--end-date",
             &day,
-            "--stop-time",
+            "--end-time",
             end,
         ],
     )
@@ -364,4 +364,121 @@ fn list_leaves_no_trace() {
         .success();
 
     assert!(!nested.exists(), "reading must not create the store");
+}
+
+#[test]
+fn add_records_an_interval_from_start_and_end_flags_without_prompts() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    let day = yesterday();
+
+    let out = stdout(
+        &dir,
+        &[
+            "add",
+            "acme/website/dev",
+            "--start-date",
+            &day,
+            "--start-time",
+            "09:00",
+            "--end-date",
+            &day,
+            "--end-time",
+            "10:30",
+        ],
+    );
+
+    assert_eq!(
+        out,
+        "Added interval for acme/website/dev: 09:00 -> 10:30 (01:30)\n"
+    );
+}
+
+#[test]
+fn add_no_longer_accepts_stop_flags() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    let day = yesterday();
+
+    for flag in ["--stop-date", "--stop-time"] {
+        let value = if flag == "--stop-date" {
+            day.as_str()
+        } else {
+            "10:00"
+        };
+        let printed = failure(&dir, &["add", "acme/website/dev", flag, value]);
+        assert!(printed.contains(flag), "{printed}");
+    }
+    assert_eq!(log_lines(&dir), 3, "nothing beyond the created elements");
+}
+
+#[test]
+fn add_refuses_the_future_unless_asked() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "me/time-off/leave"]).success();
+    let tomorrow = (chrono::Local::now().date_naive() + chrono::Duration::days(1)).to_string();
+    let args = [
+        "add",
+        "me/time-off/leave",
+        "--start-date",
+        &tomorrow,
+        "--start-time",
+        "09:00",
+        "--end-date",
+        &tomorrow,
+        "--end-time",
+        "17:00",
+    ];
+
+    let printed = failure(&dir, &args);
+    assert!(printed.contains("pass --future to allow it"), "{printed}");
+
+    let mut planned = args.to_vec();
+    planned.push("--future");
+    kt(&dir, &planned).success();
+}
+
+#[test]
+fn add_refuses_an_overlapping_interval() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    add(&dir, "acme/website/dev", "09:00", "10:00");
+    let before = log_lines(&dir);
+    let day = yesterday();
+
+    let printed = failure(
+        &dir,
+        &[
+            "add",
+            "acme/website/dev",
+            "--start-date",
+            &day,
+            "--start-time",
+            "09:30",
+            "--end-date",
+            &day,
+            "--end-time",
+            "10:30",
+        ],
+    );
+
+    assert!(printed.contains("cannot add interval"), "{printed}");
+    assert_eq!(log_lines(&dir), before);
+}
+
+#[test]
+fn add_leaves_the_last_activity_unchanged() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["new", "acme/website/qa"]).success();
+    kt(&dir, &["in", "acme/website/qa"]).success();
+    kt(&dir, &["out"]).success();
+
+    add(&dir, "acme/website/dev", "09:00", "10:00");
+
+    assert_eq!(
+        stdout(&dir, &["list"]),
+        "  acme/website/dev\n- acme/website/qa\n"
+    );
+    assert_eq!(stdout(&dir, &["in"]), "Punched in to acme/website/qa\n");
 }

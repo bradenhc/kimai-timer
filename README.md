@@ -94,7 +94,17 @@ it easy to bounce between two activities.
 `kt list` prints every activity path, marking the one you are punched in to with
 `*` and the last one with `-`.
 
-To record work after the fact, use `kt add`.
+To record work after the fact, use `kt add`. It prompts for anything you leave
+out, including the activity:
+
+```sh
+kt add acme/website/dev --start-date 2026-06-01 --start-time 09:00 \
+  --end-date 2026-06-01 --end-time 10:30
+```
+
+Times in the future are refused unless you pass `--future`, for example to enter
+planned leave. Adding an interval never changes the last activity, so `kt in`
+still resumes your live work.
 
 ## Viewing Reports
 

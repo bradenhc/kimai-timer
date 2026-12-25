@@ -32,6 +32,9 @@ and this project adheres to
   instead of IDs.
 - `kt` writes a new version of the event log. Time on an activity the log does
   not know is still reported, under `<unknown>/<unknown>/<unknown>`.
+- `kt add` takes `--start-date`, `--start-time`, `--end-date` and `--end-time`.
+  The `--stop-date` and `--stop-time` flags are gone. Without an activity path,
+  `kt add` asks you to pick an activity.
 
 - `kt add` reports the exact duration of the interval it added, instead of
   rounding it. Rounding now happens only in `kt log`.

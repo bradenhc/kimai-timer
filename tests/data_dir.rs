@@ -89,9 +89,9 @@ fn log_reports_today_alongside_time_planned_for_tomorrow() {
             &tomorrow,
             "--start-time",
             "09:00",
-            "--stop-date",
+            "--end-date",
             &tomorrow,
-            "--stop-time",
+            "--end-time",
             "17:00",
         ],
     )
