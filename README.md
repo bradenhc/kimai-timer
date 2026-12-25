@@ -146,27 +146,34 @@ Times in the future are refused unless you pass `--future`, for example to enter
 planned leave. Adding an interval never changes the last activity, so `kt in`
 still resumes your live work.
 
-To correct a mistake, use `kt amend` or `kt delete`. Choose the interval, or the
-session you are punched in to, with `--at`: a moment in local time
-(`2026-06-01T10:30`, or `10:30` for today) picks the one containing it, `now`
-picks the open session, and `last` picks the interval recorded most recently.
+To correct a mistake, use `kt amend` or `kt delete`. Without other options, each
+opens a picker listing the session you are punched in to first, then today's
+intervals, newest first; `-w`, `-p` or `-d N` widen it to the same window as
+`kt log`. To choose without the picker, as a script must, pass `--at`: a moment
+in local time (`2026-06-01T10:30`, or `10:30` for today) picks the interval or
+session containing it, `now` picks the open session, and `last` picks the
+interval recorded most recently.
 
 ```sh
+kt amend                 # pick a period, then pick each new value
+kt delete -w             # pick from the past week
 kt amend --at 10:30 --start-time 09:00
 kt amend --at now --activity website/qa
 kt delete --at last
 ```
 
 `kt amend` takes `--activity` and the same start and end flags as `kt add`, and
-changes only what you pass; it prints the period before and after. It refuses an
-end for the open session (punch out with `kt out` instead), a change that would
-overlap other recorded time, and moving time onto an archived activity. Time
-already on an archived activity can still have its start or end corrected.
-`kt delete` shows the period and asks before deleting it; `-y` (`--yes`) skips
-the question, and without a terminal to ask on it is required. Deleting the open
-session discards it without recording any time. If a moment falls inside two
-overlapping periods, `--at` lists both so you can pick a moment only one of them
-contains. `kt in` always resumes the last activity as corrected.
+changes only what you pass. With none of them it asks for the activity, start
+and (for an interval) end, starting from the current values. It prints the
+period before and after. It refuses an end for the open session (punch out with
+`kt out` instead), a change that would overlap other recorded time, and moving
+time onto an archived activity. Time already on an archived activity can still
+have its start or end corrected. `kt delete` shows the period and asks before
+deleting it; `-y` (`--yes`) skips the question, and without a terminal to ask on
+it is required. Deleting the open session discards it without recording any
+time. If a moment falls inside two overlapping periods, `--at` lists both so you
+can pick a moment only one of them contains. Without a terminal, both commands
+need `--at`. `kt in` always resumes the last activity as corrected.
 
 ## Viewing Reports
 

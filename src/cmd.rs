@@ -9,7 +9,8 @@
 //!
 //! It also holds [`Target`], the flags that switch a command's target from a Local Activity to a
 //! Local Project or Local Customer, for the commands that act on any kind of element, and
-//! [`describe_period`], the one line that names a period of work in `kt amend` and `kt delete`.
+//! [`describe_period`], the one line that names a period of work in `kt amend` and `kt delete`, and
+//! [`Window`], the `-w`/`-p`/`-d N` window of Days shared by `kt log` and the period picker.
 
 mod add;
 mod amend;
@@ -38,9 +39,10 @@ pub(crate) use rename::CommandRename;
 pub(crate) use switch::CommandSwitch;
 
 use std::fmt::Write;
+use std::ops::RangeInclusive;
 
 use anyhow::{Error, Result, bail};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use clap::{Args, ValueEnum};
 
 use crate::store::{Archived, Element, Interval, Kind, OverlapError, Period, Session, Store};
@@ -213,5 +215,112 @@ impl From<By> for Kind {
             By::Project => Kind::Project,
             By::Customer => Kind::Customer,
         }
+    }
+}
+
+/// The window of Days ending today that `kt log` reports on and the period picker of `kt amend` and
+/// `kt delete` lists, from the `-w`/`-p`/`-d N` flags. Just today by default.
+///
+#[derive(Debug, Args)]
+pub(crate) struct Window {
+    /// The number of days, ending today. Overrides --week and --period. Must be from 1 to 36525 (a
+    /// century).
+    #[arg(long, short, allow_negative_numbers = true, value_parser = parse_days)]
+    days: Option<u32>,
+
+    /// The past two weeks, ending today (sets DAYS to 14).
+    #[arg(long, short)]
+    period: bool,
+
+    /// The past week, ending today (sets DAYS to 7).
+    #[arg(long, short)]
+    week: bool,
+}
+
+impl Window {
+    /// Returns the Days in the window, from the earliest through `today`.
+    ///
+    /// The window length is resolved in priority order: `--days` > `--period` > `--week` > 1.
+    ///
+    fn days(&self, today: NaiveDate) -> RangeInclusive<NaiveDate> {
+        let days = if let Some(d) = self.days {
+            d
+        } else if self.period {
+            14
+        } else if self.week {
+            7
+        } else {
+            1
+        };
+
+        (today - Duration::days(i64::from(days) - 1))..=today
+    }
+}
+
+/// The most days `--days` accepts: a century, far beyond any real window, and well short of the
+/// dates chrono can represent.
+const MAX_DAYS: u32 = 36_525;
+
+/// Parses `--days`, which must be a whole number from 1 to [`MAX_DAYS`].
+///
+fn parse_days(s: &str) -> Result<u32, String> {
+    let days: i64 = s
+        .parse()
+        .map_err(|_| String::from("must be a whole number of days"))?;
+
+    if days < 1 {
+        return Err(String::from("must be at least 1"));
+    }
+
+    if days > i64::from(MAX_DAYS) {
+        return Err(format!("must be at most {MAX_DAYS}"));
+    }
+
+    u32::try_from(days).map_err(|_| format!("must be at most {MAX_DAYS}"))
+}
+
+// -------------------------------------------------------------------------------------------------
+// END OF LOGIC - MODULE UNIT TESTS BELOW HERE
+// -------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Debug, Parser)]
+    struct WithWindow {
+        #[command(flatten)]
+        window: Window,
+    }
+
+    fn parse(args: &[&str]) -> Result<Window, clap::Error> {
+        WithWindow::try_parse_from(std::iter::once("kt").chain(args.iter().copied()))
+            .map(|w| w.window)
+    }
+
+    #[test]
+    fn days_below_one_are_rejected() {
+        for days in ["0", "-1"] {
+            let err = parse(&["--days", days]).expect_err(days);
+            assert!(err.to_string().contains("must be at least 1"), "{err}");
+        }
+    }
+
+    #[test]
+    fn days_beyond_a_century_are_rejected() {
+        let err = parse(&["--days", "200000000"]).expect_err("too many days");
+        assert!(err.to_string().contains("must be at most"), "{err}");
+    }
+
+    #[test]
+    fn days_overrides_period_which_overrides_week() {
+        let today = NaiveDate::from_ymd_opt(2026, 3, 15).unwrap();
+        let first = |args: &[&str]| *parse(args).unwrap().days(today).start();
+        assert_eq!(first(&["-d", "30", "-p", "-w"]), today - Duration::days(29));
+        assert_eq!(first(&["-p", "-w"]), today - Duration::days(13));
+        assert_eq!(first(&["-w"]), today - Duration::days(6));
+        assert_eq!(first(&[]), today);
     }
 }

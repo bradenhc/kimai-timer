@@ -10,17 +10,15 @@
 //! Session's row in green. Raw lines always lead with the full Activity Path; JSON records leave out
 //! the names below the grouping level.
 
-use std::ops::RangeInclusive;
-
 use anyhow::Result;
-use chrono::{Duration, Local, NaiveDate, Utc};
+use chrono::{Duration, Local, Utc};
 use clap::Parser;
 use colored::{Color, Colorize};
 use serde::Serialize;
 use tabled::builder::Builder;
 use tabled::settings::Style;
 
-use super::By;
+use super::{By, Window};
 use crate::report::{Grouping, Report};
 use crate::store::{Interval, Kind, RoundingMode, Store};
 
@@ -31,35 +29,24 @@ use crate::store::{Interval, Kind, RoundingMode, Store};
 ///
 #[derive(Debug, Parser)]
 #[command(help_template = crate::HELP_TEMPLATE_OPT, styles = crate::STYLES)]
-#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct CommandLog {
     /// Show one row per Local Activity, Local Project or Local Customer. Totals are the same at
     /// every level.
     #[arg(long, value_enum, default_value_t)]
     by: By,
 
-    /// The number of days in the report. Defaults to just one (the current day). Using this flag
-    /// will override any other flags that may be used to control the number of days in the
-    /// report. Must be from 1 to 36525 (a century).
-    #[arg(long, short, allow_negative_numbers = true, value_parser = parse_days)]
-    days: Option<u32>,
-
     /// Formats the output as JSONL. Each JSON object represents a single interval, and each
     /// interval is separated by a newline.
     #[arg(long, short)]
     json: bool,
 
-    /// Display time data for the past two weeks, ending today (sets DAYS to 14).
-    #[arg(long, short)]
-    period: bool,
-
     /// Formats the output as raw interval records, one per line.
     #[arg(long, short)]
     raw: bool,
 
-    /// Display time data for the past week (sets DAYS to 7).
-    #[arg(long, short)]
-    week: bool,
+    /// The window of Days in the report, ending today.
+    #[command(flatten)]
+    window: Window,
 }
 
 impl CommandLog {
@@ -71,7 +58,7 @@ impl CommandLog {
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn execute(self, store: &Store) -> Result<()> {
         let now = Utc::now();
-        let days = self.day_range(now.with_timezone(&Local).date_naive());
+        let days = self.window.days(now.with_timezone(&Local).date_naive());
         let level = Kind::from(self.by);
         let names = |id: &_| store.activity_names(id);
 
@@ -97,24 +84,6 @@ impl CommandLog {
         }
 
         Ok(())
-    }
-
-    /// Resolves the window of days to report on, from the earliest day through `today`.
-    ///
-    /// The window length is resolved in priority order: `--days` > `--period` > `--week` > 1.
-    ///
-    fn day_range(&self, today: NaiveDate) -> RangeInclusive<NaiveDate> {
-        let days = if let Some(d) = self.days {
-            d
-        } else if self.period {
-            14
-        } else if self.week {
-            7
-        } else {
-            1
-        };
-
-        (today - Duration::days(i64::from(days) - 1))..=today
     }
 
     /// Prints each interval as a single human-readable line: `<path> <start> - <end> (HH:MM)`.
@@ -286,28 +255,6 @@ impl CommandLog {
     }
 }
 
-/// The most days `--days` accepts: a century, far beyond any real report, and well short of the
-/// dates chrono can represent.
-const MAX_DAYS: u32 = 36_525;
-
-/// Parses `--days`, which must be a whole number from 1 to [`MAX_DAYS`].
-///
-fn parse_days(s: &str) -> Result<u32, String> {
-    let days: i64 = s
-        .parse()
-        .map_err(|_| String::from("must be a whole number of days"))?;
-
-    if days < 1 {
-        return Err(String::from("must be at least 1"));
-    }
-
-    if days > i64::from(MAX_DAYS) {
-        return Err(format!("must be at most {MAX_DAYS}"));
-    }
-
-    u32::try_from(days).map_err(|_| format!("must be at most {MAX_DAYS}"))
-}
-
 /// One interval as emitted by `--json`. It carries names, never IDs, down to the grouping level.
 ///
 #[derive(Serialize)]
@@ -330,37 +277,4 @@ struct IntervalRecord<'a> {
 
     /// End of the interval, as seconds since the UNIX epoch.
     end: i64,
-}
-
-// -------------------------------------------------------------------------------------------------
-// END OF LOGIC - MODULE UNIT TESTS BELOW HERE
-// -------------------------------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse(args: &[&str]) -> Result<CommandLog, clap::Error> {
-        CommandLog::try_parse_from(std::iter::once("log").chain(args.iter().copied()))
-    }
-
-    #[test]
-    fn days_below_one_are_rejected() {
-        for days in ["0", "-1"] {
-            let err = parse(&["--days", days]).expect_err(days);
-            assert!(err.to_string().contains("must be at least 1"), "{err}");
-        }
-    }
-
-    #[test]
-    fn days_beyond_a_century_are_rejected() {
-        let err = parse(&["--days", "200000000"]).expect_err("too many days");
-        assert!(err.to_string().contains("must be at most"), "{err}");
-    }
-
-    #[test]
-    fn one_or_more_days_are_accepted() {
-        assert_eq!(parse(&["--days", "1"]).unwrap().days, Some(1));
-        assert_eq!(parse(&["-d", "30"]).unwrap().days, Some(30));
-    }
 }

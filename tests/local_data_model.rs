@@ -1025,11 +1025,11 @@ fn amend_needs_a_selector_and_something_to_change() {
     kt(&dir, &["new", "acme/website/dev"]).success();
     add(&dir, "dev", "09:00", "10:00");
 
-    let err = failure(&dir, &["amend", "--start-time", "08:00"]);
-    assert!(err.contains("--at"), "{err}");
-
+    let before = log_lines(&dir);
     let err = failure(&dir, &["amend", "--at", &yesterday_at("09:30")]);
     assert!(err.contains("nothing to amend"), "{err}");
+    assert!(err.contains("terminal"), "{err}");
+    assert_eq!(log_lines(&dir), before);
 
     let err = failure(&dir, &["amend", "--at", "9h30", "--start-time", "08:00"]);
     assert!(err.contains("invalid --at"), "{err}");
@@ -1162,4 +1162,37 @@ fn replay_skips_an_amend_of_a_deleted_interval_with_a_warning() {
         "{out}"
     );
     assert!(!out.contains(&shown("09:00:00")), "{out}");
+}
+
+#[test]
+fn amend_and_delete_without_at_or_a_terminal_refuse_pointing_at_at_and_write_nothing() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    add(&dir, "dev", "09:00", "10:00");
+    let before = log_lines(&dir);
+
+    for args in [
+        &["amend", "--start-time", "08:00"][..],
+        &["amend"],
+        &["delete", "--yes"],
+        &["delete", "-w"],
+        &["delete", "-p", "-y"],
+        &["amend", "-d", "3"],
+    ] {
+        let err = failure(&dir, args);
+        assert!(err.contains("no terminal"), "{args:?}: {err}");
+        assert!(err.contains("--at"), "{args:?}: {err}");
+    }
+
+    assert_eq!(log_lines(&dir), before);
+}
+
+#[test]
+fn the_picker_window_flags_cannot_be_combined_with_at() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    add(&dir, "dev", "09:00", "10:00");
+
+    let err = failure(&dir, &["delete", "--at", "last", "-w", "-y"]);
+    assert!(err.contains("cannot be used with"), "{err}");
 }

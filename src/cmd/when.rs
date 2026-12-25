@@ -80,13 +80,16 @@ pub(super) fn parse_time_flag(
 ///
 /// Times are offered in 3-minute increments to keep the list short; use the `--start-time` and
 /// `--end-time` flags for any other minute. When today is selected without `--future`, the cap
-/// is snapped down to the nearest 3-minute boundary at or before the current minute.
+/// is snapped down to the nearest 3-minute boundary at or before the current minute. When
+/// `starting` is `Some`, the list opens on that minute, which is offered even when it is off the
+/// grid or past the cap, so a current value can always be kept.
 ///
 pub(super) fn select_time(
     prompt: &str,
     date: NaiveDate,
     now: DateTime<Local>,
     allow_future: bool,
+    starting: Option<NaiveTime>,
 ) -> Result<String> {
     let today = now.date_naive();
 
@@ -97,9 +100,33 @@ pub(super) fn select_time(
     };
     let cap = (raw_cap / 3) * 3;
 
-    let times = build_time_options(cap);
+    let (times, cursor) = time_options_from(cap, starting);
 
-    Ok(Select::new(prompt, times).prompt()?)
+    Ok(Select::new(prompt, times)
+        .with_starting_cursor(cursor)
+        .prompt()?)
+}
+
+/// Builds the selectable times up to `cap_minutes`, as [`build_time_options`] does, plus the
+/// minute of `starting` when it is off the grid or past the cap, and returns them with the index
+/// of `starting` (or 0 without one).
+///
+fn time_options_from(cap_minutes: u16, starting: Option<NaiveTime>) -> (Vec<String>, usize) {
+    let mut times = build_time_options(cap_minutes);
+    let Some(starting) = starting else {
+        return (times, 0);
+    };
+
+    let starting = format!("{:02}:{:02}", starting.hour(), starting.minute());
+    let cursor = match times.binary_search(&starting) {
+        Ok(i) => i,
+        Err(i) => {
+            times.insert(i, starting);
+            i
+        }
+    };
+
+    (times, cursor)
 }
 
 /// Builds the list of selectable time strings from `00:00` up to and including `cap_minutes`.
@@ -194,6 +221,26 @@ mod tests {
         let times = build_time_options(cap);
         assert_eq!(times.len(), 1);
         assert_eq!(times[0], "00:00");
+    }
+
+    #[test]
+    fn time_options_open_on_the_starting_minute() {
+        let at = |h, m| NaiveTime::from_hms_opt(h, m, 42);
+
+        let (times, cursor) = time_options_from(1437, at(9, 3));
+        assert_eq!((times.len(), times[cursor].as_str()), (480, "09:03"));
+
+        let (times, cursor) = time_options_from(1437, at(9, 4));
+        assert_eq!((times.len(), times[cursor].as_str()), (481, "09:04"));
+        assert_eq!(times[cursor - 1..=cursor + 1], ["09:03", "09:04", "09:06"]);
+
+        let (times, cursor) = time_options_from(600, at(23, 0));
+        assert_eq!(
+            (times.last().unwrap().as_str(), cursor),
+            ("23:00", times.len() - 1)
+        );
+
+        assert_eq!(time_options_from(600, None).1, 0);
     }
 
     #[test]

@@ -81,7 +81,7 @@ impl CommandAdd {
             Some(s) => {
                 when::parse_time_flag(&s, "--start-time", start_date, now_local, self.future)?
             }
-            None => when::select_time("Start time?", start_date, now_local, self.future)?,
+            None => when::select_time("Start time?", start_date, now_local, self.future, None)?,
         };
         let end_date = match self.end_date {
             Some(s) => when::parse_date(&s, "--end-date", today, self.future)?,
@@ -89,7 +89,7 @@ impl CommandAdd {
         };
         let end_time = match self.end_time {
             Some(s) => when::parse_time_flag(&s, "--end-time", end_date, now_local, self.future)?,
-            None => when::select_time("End time?  ", end_date, now_local, self.future)?,
+            None => when::select_time("End time?  ", end_date, now_local, self.future, None)?,
         };
 
         let start = when::combine_date_time(start_date, &start_time)?;

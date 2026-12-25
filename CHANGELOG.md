@@ -36,8 +36,11 @@ and this project adheres to
 - `kt amend` corrects the activity, start or end of an interval, or the activity
   or start of the session you are punched in to, and prints it before and after.
   `kt delete` deletes an interval or discards the open session after asking
-  (`-y/--yes` skips the question). Both choose the period with
-  `--at <YYYY-MM-DDTHH:MM|HH:MM|now|last>`.
+  (`-y/--yes` skips the question). Both choose the period from a picker listing
+  the open session, then today's intervals newest first (`-w`, `-p` or `-d N`
+  widen it as in `kt log`), or with `--at <YYYY-MM-DDTHH:MM|HH:MM|now|last>`.
+  `kt amend` with no field flags asks for each field, starting from its current
+  value.
 
 ### Changed
 
