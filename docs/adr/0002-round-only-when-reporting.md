@@ -7,8 +7,8 @@ Local Project's or Local Customer's time on a Day, a Day's total, the window's
 total) is the sum of those rounded amounts, so a Report grouped by Local Project
 or Local Customer shows the same totals as one grouped by Local Activity.
 Rounding individual Local Intervals would compound the error across a day and
-lose information that can never be recovered; rounding the daily total keeps
-the error to at most one step per Local Activity per Day. The default mode is
+lose information that can never be recovered; rounding the daily total keeps the
+error to at most one step per Local Activity per Day. The default mode is
 Decimal (steps of 0.01 hours, or 36 seconds), so that reported hours times an
 hourly rate never produces a repeating decimal on an invoice. Classic mode
 (steps of n minutes, typically 3) exists to match Kimai's own rounding

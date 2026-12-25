@@ -114,8 +114,8 @@ Session's start or Local Activity. The Event Log keeps the original.\
 _Avoid_: Edit, update
 
 **Delete**:\
-Removing a Local Interval, or discarding the open Local Session without making
-a Local Interval. The Event Log keeps the original. Local Customers, Local
+Removing a Local Interval, or discarding the open Local Session without making a
+Local Interval. The Event Log keeps the original. Local Customers, Local
 Projects and Local Activities are never Deleted, only Archived.\
 _Avoid_: Remove, discard
 
