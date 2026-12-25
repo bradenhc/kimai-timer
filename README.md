@@ -84,6 +84,13 @@ when you start and stop working on it. Running `kt in` with another activity
 while you are punched in punches you out of the first and in to the second in
 one step.
 
+Wherever `kt` expects an activity, such as `kt in` or `kt add`, you can give
+just the end of its path, like `website/dev` or `dev`, as long as exactly one
+activity matches. The last part is always an activity's name, so `acme/website`
+means the activity `website` in the project `acme`. If more than one activity
+matches, `kt` lists their full paths so you can pick one; if none does, it
+suggests similar paths. `kt new` always needs the full path.
+
 Running `kt in` with no arguments punches you back in to the last activity you
 punched out of. While punched in, `kt switch` does the same thing, which makes
 it easy to bounce between two activities.
@@ -93,7 +100,17 @@ it easy to bounce between two activities.
 `kt list --by customer` list projects (`customer/project`) or customers instead,
 marked the same way.
 
-To record work after the fact, use `kt add`.
+To record work after the fact, use `kt add`. It prompts for anything you leave
+out, including the activity:
+
+```sh
+kt add acme/website/dev --start-date 2026-06-01 --start-time 09:00 \
+  --end-date 2026-06-01 --end-time 10:30
+```
+
+Times in the future are refused unless you pass `--future`, for example to enter
+planned leave. Adding an interval never changes the last activity, so `kt in`
+still resumes your live work.
 
 ## Viewing Reports
 

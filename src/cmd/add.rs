@@ -3,7 +3,7 @@
 //! Implements the `kt add` subcommand for manually inserting time intervals.
 //!
 //! Used primarily to record work that was not tracked. The command prompts for a Local Activity,
-//! start date/time, and stop date/time, then appends the resulting Local Interval to the event
+//! start date/time, and end date/time, then appends the resulting Local Interval to the event
 //! log. By default, future dates and times are restricted so accidental future entries cannot be
 //! created; pass `--future` to bypass this when pre-entering known events like PTO or holidays.
 
@@ -14,14 +14,15 @@ use colored::Colorize;
 use inquire::{DateSelect, Select};
 
 use crate::cmd::explain_overlap;
-use crate::store::Store;
+use crate::store::{Archived, Store};
 
 /// Arguments for the `kt add` subcommand.
 ///
 #[derive(Debug, Parser)]
 #[command(help_template = crate::HELP_TEMPLATE_OPT_ARG, styles = crate::STYLES)]
 pub(crate) struct CommandAdd {
-    /// The full Activity Path to add an interval for (must have been created with `new`).
+    /// The Activity Path, or a Partial Path matching one Local Activity, to add an interval for.
+    /// Without one, a picker over the Local Activities chooses it.
     path: Option<String>,
 
     /// Allow selecting dates and times in the future (e.g. for pre-entering PTO or holidays).
@@ -36,17 +37,17 @@ pub(crate) struct CommandAdd {
     #[arg(long)]
     start_time: Option<String>,
 
-    /// Stop date in YYYY-MM-DD format. Skips the interactive date picker when provided.
+    /// End date in YYYY-MM-DD format. Skips the interactive date picker when provided.
     #[arg(long)]
-    stop_date: Option<String>,
+    end_date: Option<String>,
 
-    /// Stop time in HH:MM format. Skips the interactive time picker when provided.
+    /// End time in HH:MM format. Skips the interactive time picker when provided.
     #[arg(long)]
-    stop_time: Option<String>,
+    end_time: Option<String>,
 }
 
 impl CommandAdd {
-    /// Runs the add flow: selects a Local Activity, prompts for start/stop date+time, saves the
+    /// Runs the add flow: selects a Local Activity, prompts for start/end date+time, saves the
     /// interval.
     ///
     /// Snapshots the current local time once at entry so all pickers share a consistent "now"
@@ -55,7 +56,7 @@ impl CommandAdd {
     ///
     pub(crate) fn execute(self, store: &mut Store) -> Result<()> {
         let activity_id = if let Some(path) = self.path {
-            store.resolve_activity(&path)?
+            store.resolve_activity(&path, Archived::Exclude)?
         } else {
             let mut known = store.activities();
 
@@ -82,30 +83,30 @@ impl CommandAdd {
             }
             None => Self::select_time("Start time?", start_date, now_local, self.future)?,
         };
-        let stop_date = match self.stop_date {
-            Some(s) => Self::parse_date(&s, "--stop-date", today, self.future)?,
-            None => Self::select_date("Stop date? ", today, Some(start_date), self.future)?,
+        let end_date = match self.end_date {
+            Some(s) => Self::parse_date(&s, "--end-date", today, self.future)?,
+            None => Self::select_date("End date?  ", today, Some(start_date), self.future)?,
         };
-        let stop_time = match self.stop_time {
-            Some(s) => Self::parse_time_flag(&s, "--stop-time", stop_date, now_local, self.future)?,
-            None => Self::select_time("Stop time? ", stop_date, now_local, self.future)?,
+        let end_time = match self.end_time {
+            Some(s) => Self::parse_time_flag(&s, "--end-time", end_date, now_local, self.future)?,
+            None => Self::select_time("End time?  ", end_date, now_local, self.future)?,
         };
 
         let start = Self::combine_date_time(start_date, &start_time)?;
-        let stop = Self::combine_date_time(stop_date, &stop_time)?;
+        let end = Self::combine_date_time(end_date, &end_time)?;
 
-        if stop <= start {
-            bail!("stop time must be after start time");
+        if end <= start {
+            bail!("end time must be after start time");
         }
 
         // Recorded times are never rounded (ADR-0002), so neither is the duration reported here.
-        let duration = match store.add_interval(activity_id, start, stop) {
+        let duration = match store.add_interval(activity_id, start, end) {
             Ok(interval) => interval.duration(),
             Err(e) => return Err(explain_overlap(store, e, "cannot add interval", None)),
         };
 
         println!(
-            "Added interval for {}: {start_time} -> {stop_time} ({:02}:{:02})",
+            "Added interval for {}: {start_time} -> {end_time} ({:02}:{:02})",
             activity_path.green(),
             duration.num_hours(),
             duration.num_minutes() % 60
@@ -117,7 +118,7 @@ impl CommandAdd {
     /// Prompts the user to select a date from a picker in the console.
     ///
     /// The `today` and `allow_future` parameters control whether dates are capped at today. When
-    /// `starting` is `Some`, the picker opens on that date — used to pre-seed the stop date with
+    /// `starting` is `Some`, the picker opens on that date — used to pre-seed the end date with
     /// the already-chosen start date.
     ///
     fn select_date(
@@ -177,7 +178,7 @@ impl CommandAdd {
     /// Prompts the user to select a time from a list in the console.
     ///
     /// Times are offered in 3-minute increments to keep the list short; use the `--start-time` and
-    /// `--stop-time` flags for any other minute. When today is selected without `--future`, the cap
+    /// `--end-time` flags for any other minute. When today is selected without `--future`, the cap
     /// is snapped down to the nearest 3-minute boundary at or before the current minute.
     ///
     fn select_time(
@@ -377,7 +378,7 @@ mod tests {
             .and_local_timezone(Local)
             .unwrap();
         let err =
-            CommandAdd::parse_time_flag("23:59", "--stop-time", today, now, false).unwrap_err();
+            CommandAdd::parse_time_flag("23:59", "--end-time", today, now, false).unwrap_err();
         assert!(err.to_string().contains("--future"));
     }
 
@@ -389,7 +390,7 @@ mod tests {
             .unwrap()
             .and_local_timezone(Local)
             .unwrap();
-        let result = CommandAdd::parse_time_flag("23:59", "--stop-time", today, now, true);
+        let result = CommandAdd::parse_time_flag("23:59", "--end-time", today, now, true);
         assert_eq!(result.unwrap(), "23:59");
     }
 
@@ -398,7 +399,7 @@ mod tests {
         // "Future" time on a past date is fine even without --future.
         let past_date = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
         let now: DateTime<Local> = Local::now();
-        let result = CommandAdd::parse_time_flag("23:59", "--stop-time", past_date, now, false);
+        let result = CommandAdd::parse_time_flag("23:59", "--end-time", past_date, now, false);
         assert!(result.is_ok());
     }
 }

@@ -45,6 +45,20 @@ impl Display for Kind {
     }
 }
 
+/// The ID of one element of the Local data model, of any kind.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Element {
+    /// A Local Customer.
+    Customer(CustomerId),
+
+    /// A Local Project.
+    Project(ProjectId),
+
+    /// A Local Activity.
+    Activity(ActivityId),
+}
+
 /// A Local Customer.
 ///
 #[derive(Clone, Debug)]
@@ -176,6 +190,62 @@ impl Hierarchy {
     ///
     pub(crate) fn activities(&self) -> impl Iterator<Item = &Activity> {
         self.activities.values()
+    }
+
+    /// Returns every element of `kind`, in no particular order.
+    ///
+    pub(crate) fn elements(&self, kind: Kind) -> Vec<Element> {
+        match kind {
+            Kind::Customer => self
+                .customers
+                .keys()
+                .cloned()
+                .map(Element::Customer)
+                .collect(),
+            Kind::Project => self
+                .projects
+                .keys()
+                .cloned()
+                .map(Element::Project)
+                .collect(),
+            Kind::Activity => self
+                .activities
+                .keys()
+                .cloned()
+                .map(Element::Activity)
+                .collect(),
+        }
+    }
+
+    /// Returns the names along the path of a known element, from its Local Customer down to the
+    /// element itself, or `None` if the element or one of its ancestors is unknown.
+    ///
+    pub(crate) fn names(&self, element: &Element) -> Option<Vec<&Name>> {
+        match element {
+            Element::Customer(id) => Some(vec![&self.customers.get(id)?.name]),
+            Element::Project(id) => {
+                let p = self.projects.get(id)?;
+                let mut names = self.names(&Element::Customer(p.customer_id.clone()))?;
+                names.push(&p.name);
+                Some(names)
+            }
+            Element::Activity(id) => {
+                let a = self.activities.get(id)?;
+                let mut names = self.names(&Element::Project(a.project_id.clone()))?;
+                names.push(&a.name);
+                Some(names)
+            }
+        }
+    }
+
+    /// Returns the full path of an element, with placeholder segments for anything unknown.
+    ///
+    pub(crate) fn path(&self, element: &Element) -> String {
+        match element {
+            Element::Customer(id) => self.customer_name(id).to_string(),
+            Element::Project(id) => self.project_names(id).path(Kind::Project),
+            Element::Activity(id) => self.activity_path(id),
+        }
     }
 
     /// Returns every Local Customer named `name`, ignoring case.

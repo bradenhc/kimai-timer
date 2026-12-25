@@ -21,6 +21,9 @@ and this project adheres to
   and project, printing one line for each thing it created.
   `kt new --customer <name>` and `kt new --project <customer/project>` create
   just that element.
+- `kt in` and `kt add` accept the end of an activity path, such as `website/dev`
+  or `dev`, when exactly one activity matches. An ambiguous path lists every
+  full path it matches, and an unknown one suggests similar full paths.
 
 ### Changed
 
@@ -33,6 +36,9 @@ and this project adheres to
   instead of IDs.
 - `kt` writes a new version of the event log. Time on an activity the log does
   not know is still reported, under `<unknown>/<unknown>/<unknown>`.
+- `kt add` takes `--start-date`, `--start-time`, `--end-date` and `--end-time`.
+  The `--stop-date` and `--stop-time` flags are gone. Without an activity path,
+  `kt add` asks you to pick an activity.
 
 - `kt add` reports the exact duration of the interval it added, instead of
   rounding it. Rounding now happens only in `kt log`.

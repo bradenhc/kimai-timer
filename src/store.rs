@@ -39,7 +39,7 @@ pub(crate) use event::{ActivityId, CustomerId, IntervalId, ProjectId, SessionId}
 use event::{Envelope, Event};
 pub(crate) use fs::StoreRoot;
 use hierarchy::{Activity, Customer, Hierarchy, Project};
-pub(crate) use hierarchy::{ActivityNames, Kind};
+pub(crate) use hierarchy::{ActivityNames, Element, Kind};
 pub(crate) use interval::{Interval, RoundingMode, TimeDuration};
 use name::{Name, SEPARATOR};
 pub(crate) use overlap::OverlapError;
@@ -107,42 +107,59 @@ impl Store {
         self.create(path, Kind::Activity)
     }
 
-    /// Resolves a full Activity Path to the one Local Activity it names, ignoring case.
+    /// Resolves a full or Partial Path to the one element of `kind` it names.
     ///
-    /// Fails with a [`ResolveError`]: not found (with similar paths as suggestions), or ambiguous
-    /// when names collided in a merged log.
+    /// The path's segments must match the trailing segments of the element's full path, ignoring
+    /// case, so its last segment is always the name of an element of `kind`. There is no prefix
+    /// or fuzzy matching. `archived` says whether archived elements may match.
     ///
-    pub(crate) fn resolve_activity(&self, path: &str) -> Result<ActivityId> {
+    /// Fails with a [`ResolveError`]: not found (with similar full paths of `kind` as
+    /// suggestions), or ambiguous (listing the full path of every match), which includes names
+    /// that collided in a merged log.
+    ///
+    pub(crate) fn resolve(&self, path: &str, kind: Kind, _archived: Archived) -> Result<Element> {
+        // Nothing can be archived yet, so both settings match the same elements.
+
         let h = &self.state.hierarchy;
         let segments: Vec<&str> = path.split(SEPARATOR).collect();
 
-        let matches: Vec<&Activity> = match segments.as_slice() {
-            [customer, project, activity] => h
-                .customers_named(customer)
-                .flat_map(|c| h.projects_named(&c.id, project))
-                .flat_map(|p| h.activities_named(&p.id, activity))
-                .collect(),
-            _ => Vec::new(),
-        };
+        let mut matches: Vec<Element> = h
+            .elements(kind)
+            .into_iter()
+            .filter(|e| h.names(e).is_some_and(|names| ends_with(&names, &segments)))
+            .collect();
 
-        match matches.as_slice() {
-            [one] => Ok(one.id.clone()),
+        match matches.len() {
+            1 => Ok(matches.remove(0)),
 
-            [] => Err(ResolveError::NotFound {
+            0 => Err(ResolveError::NotFound {
+                kind,
                 path: path.to_string(),
-                suggestions: self.suggestions(path),
+                suggestions: self.suggestions(path, kind),
             }
             .into()),
 
-            many => {
-                let mut paths: Vec<String> = many.iter().map(|a| h.activity_path(&a.id)).collect();
+            _ => {
+                let mut paths: Vec<String> = matches.iter().map(|e| h.path(e)).collect();
                 sort_ignoring_case(&mut paths);
                 Err(ResolveError::Ambiguous {
+                    kind,
                     path: path.to_string(),
                     matches: paths,
                 }
                 .into())
             }
+        }
+    }
+
+    /// Resolves a full Activity Path or Partial Path to the one Local Activity it names.
+    ///
+    /// See [`Store::resolve`].
+    ///
+    pub(crate) fn resolve_activity(&self, path: &str, archived: Archived) -> Result<ActivityId> {
+        match self.resolve(path, Kind::Activity, archived)? {
+            Element::Activity(id) => Ok(id),
+            other => bail!("resolved an activity path to {other:?}"),
         }
     }
 
@@ -166,6 +183,17 @@ impl Store {
         let mut all = self.state.hierarchy.paths(kind);
         all.sort_by_cached_key(|path| path.to_ascii_lowercase());
         all
+    }
+
+    /// Returns the full path of an element, or a placeholder path when the Event Log does not
+    /// know it.
+    ///
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by rename and archive (#38, #39)")
+    )]
+    pub(crate) fn path(&self, element: &Element) -> String {
+        self.state.hierarchy.path(element)
     }
 
     /// Returns every Local Activity with its Activity Path, sorted by path ignoring case.
@@ -438,20 +466,36 @@ impl Store {
         Ok(())
     }
 
-    /// Returns up to a few full Activity Paths similar to `path`, for a "did you mean" hint.
+    /// Returns up to a few full paths of `kind` similar to `path`, for a "did you mean" hint.
     ///
-    fn suggestions(&self, path: &str) -> Vec<String> {
-        let known: Vec<String> = self.activities().into_iter().map(|(_, p)| p).collect();
+    /// `path` is compared with the same number of trailing segments of each full path, so a
+    /// mistyped Partial Path finds the element it was meant to name.
+    ///
+    fn suggestions(&self, path: &str, kind: Kind) -> Vec<String> {
+        let h = &self.state.hierarchy;
+        let depth = path.split(SEPARATOR).count();
+
+        let mut known: Vec<(String, String)> = h
+            .elements(kind)
+            .iter()
+            .filter_map(|e| {
+                let names = h.names(e)?;
+                let tail = &names[names.len().saturating_sub(depth)..];
+                let tail: Vec<&str> = tail.iter().map(|n| n.as_str()).collect();
+                Some((h.path(e), tail.join(&SEPARATOR.to_string())))
+            })
+            .collect();
+        known.sort_by_cached_key(|(full, _)| full.to_ascii_lowercase());
 
         let mut engine = SimSearch::new();
-        for (i, candidate) in known.iter().enumerate() {
-            engine.insert(i, candidate);
+        for (i, (_, tail)) in known.iter().enumerate() {
+            engine.insert(i, tail);
         }
 
         engine
             .search(path)
             .into_iter()
-            .map(|i| known[i].clone())
+            .map(|i| known[i].0.clone())
             .collect()
     }
 
@@ -525,6 +569,16 @@ fn only<T>(mut it: impl Iterator<Item = T>, name: &Name) -> Result<Option<T>> {
     Ok(first)
 }
 
+/// Returns whether `segments` match the trailing `names` of a full path, ignoring case.
+///
+fn ends_with(names: &[&Name], segments: &[&str]) -> bool {
+    segments.len() <= names.len()
+        && names[names.len() - segments.len()..]
+            .iter()
+            .zip(segments)
+            .all(|(name, segment)| name.matches(segment))
+}
+
 /// Describes the shape of a full path to an element of `kind`.
 ///
 fn full_path_shape(kind: Kind) -> &'static str {
@@ -558,12 +612,30 @@ impl Created {
     }
 }
 
+/// Whether resolving a path may match archived elements.
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Archived {
+    /// Archived elements never match: for Punch In, Switch, `add` and the targets of `amend`.
+    Exclude,
+
+    /// Archived elements match too: for `rename`, `archive` and `unarchive`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by rename and archive (#38, #39)")
+    )]
+    Include,
+}
+
 /// A path did not name exactly one element.
 ///
 #[derive(Clone, Debug)]
 pub(crate) enum ResolveError {
     /// Nothing matched the path.
     NotFound {
+        /// The kind of element looked for.
+        kind: Kind,
+
         /// The path as given.
         path: String,
 
@@ -573,6 +645,9 @@ pub(crate) enum ResolveError {
 
     /// More than one element matched the path.
     Ambiguous {
+        /// The kind of element looked for.
+        kind: Kind,
+
         /// The path as given.
         path: String,
 
@@ -584,16 +659,24 @@ pub(crate) enum ResolveError {
 impl Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotFound { path, suggestions } => {
-                write!(f, "no activity matches '{path}'")?;
+            Self::NotFound {
+                kind,
+                path,
+                suggestions,
+            } => {
+                write!(f, "no {kind} matches '{path}'")?;
                 if !suggestions.is_empty() {
                     write!(f, ": did you mean {}?", suggestions.join(", "))?;
                 }
                 Ok(())
             }
 
-            Self::Ambiguous { path, matches } => {
-                write!(f, "'{path}' matches more than one activity:")?;
+            Self::Ambiguous {
+                kind,
+                path,
+                matches,
+            } => {
+                write!(f, "'{path}' matches more than one {kind}:")?;
                 for m in matches {
                     write!(f, "\n  - {m}")?;
                 }
@@ -882,7 +965,7 @@ mod tests {
     }
 
     fn id_of(store: &Store, path: &str) -> ActivityId {
-        store.resolve_activity(path).unwrap()
+        store.resolve_activity(path, Archived::Exclude).unwrap()
     }
 
     fn ids(intervals: &[Interval]) -> Vec<String> {
@@ -1085,7 +1168,9 @@ mod tests {
         store.create_activity("acme/website/dev").unwrap();
         store.create_activity("acme/app/dev").unwrap();
 
-        let id = store.resolve_activity("ACME/Website/DEV").unwrap();
+        let id = store
+            .resolve_activity("ACME/Website/DEV", Archived::Exclude)
+            .unwrap();
 
         assert_eq!(store.activity_path(&id), "acme/website/dev");
     }
@@ -1096,12 +1181,150 @@ mod tests {
         let mut store = store_in(&dir);
         store.create_activity("acme/website/dev").unwrap();
 
-        let err = store.resolve_activity("acme/websit/dev").unwrap_err();
+        let err = store
+            .resolve_activity("acme/websit/dev", Archived::Exclude)
+            .unwrap_err();
 
         let ResolveError::NotFound { suggestions, .. } = err.downcast_ref().unwrap() else {
             panic!("expected not found: {err}");
         };
         assert_eq!(suggestions, &["acme/website/dev"]);
+    }
+
+    #[test]
+    fn a_trailing_partial_path_resolves_when_one_activity_matches() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        store.create_activity("acme/app/qa").unwrap();
+
+        for path in ["website/dev", "DEV", "Acme/Website/Dev"] {
+            let id = store.resolve_activity(path, Archived::Exclude).unwrap();
+            assert_eq!(store.activity_path(&id), "acme/website/dev", "{path}");
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_partial_path_fails_listing_every_full_path_that_matches() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("globex/app/dev").unwrap();
+        store.create_activity("acme/website/Dev").unwrap();
+
+        let err = store
+            .resolve_activity("dev", Archived::Exclude)
+            .unwrap_err();
+
+        let ResolveError::Ambiguous { matches, .. } = err.downcast_ref().unwrap() else {
+            panic!("expected ambiguous: {err}");
+        };
+        assert_eq!(matches, &["acme/website/Dev", "globex/app/dev"]);
+    }
+
+    #[test]
+    fn the_last_segment_of_a_path_is_always_an_activity_name() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+
+        let err = store
+            .resolve_activity("acme/website", Archived::Exclude)
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref(),
+            Some(ResolveError::NotFound { .. })
+        ));
+
+        store.create_activity("globex/acme/website").unwrap();
+        let id = store
+            .resolve_activity("acme/website", Archived::Exclude)
+            .unwrap();
+        assert_eq!(store.activity_path(&id), "globex/acme/website");
+    }
+
+    #[test]
+    fn a_path_longer_than_a_full_path_matches_nothing() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+
+        let err = store
+            .resolve_activity("x/acme/website/dev", Archived::Include)
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref(),
+            Some(ResolveError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn projects_resolve_by_partial_path_within_their_kind() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        store.create_activity("globex/website/dev").unwrap();
+        store.create_project("acme/app").unwrap();
+
+        let app = store
+            .resolve("APP", Kind::Project, Archived::Exclude)
+            .unwrap();
+        let full = store
+            .resolve("acme/app", Kind::Project, Archived::Exclude)
+            .unwrap();
+        assert_eq!(app, full);
+        assert_eq!(store.path(&app), "acme/app");
+
+        let err = store
+            .resolve("website", Kind::Project, Archived::Exclude)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "'website' matches more than one project:\n  - acme/website\n  - globex/website"
+        );
+
+        // A Local Activity's path does not name a Local Project.
+        let err = store
+            .resolve("website/dev", Kind::Project, Archived::Exclude)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("no project matches 'website/dev'")
+        );
+    }
+
+    #[test]
+    fn customers_resolve_by_name_with_suggestions_from_customer_names() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("Acme/website/dev").unwrap();
+
+        let acme = store
+            .resolve("acme", Kind::Customer, Archived::Exclude)
+            .unwrap();
+        assert_eq!(store.path(&acme), "Acme");
+
+        let err = store
+            .resolve("acm", Kind::Customer, Archived::Exclude)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "no customer matches 'acm': did you mean Acme?"
+        );
+    }
+
+    #[test]
+    fn names_that_collided_in_a_merged_log_resolve_as_ambiguous() {
+        let dir = tempdir().unwrap();
+        seed(dir.path(), &acme_website(&[("a1", "dev"), ("a2", "DEV")]));
+        let store = store_in(&dir);
+
+        for path in ["dev", "website/dev", "acme/website/Dev"] {
+            let err = store.resolve_activity(path, Archived::Exclude).unwrap_err();
+            let ResolveError::Ambiguous { matches, .. } = err.downcast_ref().unwrap() else {
+                panic!("expected ambiguous for {path}: {err}");
+            };
+            assert_eq!(matches.len(), 2, "{path}");
+        }
     }
 
     // --- Tracking time --------------------------------------------------------------------------
@@ -1559,7 +1782,9 @@ mod tests {
         let mut store = store_in(&dir);
 
         assert_eq!(store.activities().len(), 2);
-        let err = store.resolve_activity("acme/website/dev").unwrap_err();
+        let err = store
+            .resolve_activity("acme/website/dev", Archived::Exclude)
+            .unwrap_err();
         let ResolveError::Ambiguous { matches, .. } = err.downcast_ref().unwrap() else {
             panic!("expected ambiguous: {err}");
         };
