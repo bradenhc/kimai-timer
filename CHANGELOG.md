@@ -49,7 +49,8 @@ and this project adheres to
   `-`, `_` and `.`, and be 2 to 150 characters long. They are compared ignoring
   case and must be unique among their siblings.
 - `kt in`, `kt add`, `kt list` and `kt log` use full activity paths instead of
-  project names. `kt list` and `kt log` sort them ignoring case.
+  project names. `kt list` and `kt log` sort them ignoring case, and `kt log`
+  shows paths that differ only in case on one row.
 - `kt log --json` records carry `customer`, `project` and `activity` names
   instead of IDs.
 - `kt` writes a new version of the event log. Time on an activity the log does

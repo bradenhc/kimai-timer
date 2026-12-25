@@ -397,6 +397,50 @@ fn table_rows(table: &str) -> Vec<(String, String)> {
 }
 
 #[test]
+fn paths_that_collide_on_replay_ignoring_case_share_one_row_and_marker() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["new", "globex/website/dev"]).success();
+    add(&dir, "acme/website/dev", "09:00", "10:00");
+    add(&dir, "globex/website/dev", "10:00", "10:30");
+    kt(&dir, &["in", "globex/website/dev"]).success();
+
+    // A merged log can rename globex to a name acme already has, differing only in case.
+    let events = dir.path().join("events.jsonl");
+    let mut log = std::fs::read_to_string(&events).unwrap();
+    let globex = log
+        .lines()
+        .find(|l| l.contains(r#""name":"globex""#))
+        .and_then(|l| l.split(r#""id":""#).nth(1))
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .to_string();
+    log.push_str(&format!(
+        r#"{{"v":2,"id":"r1","ts":1000,"event":{{"type":"CustomerRenamed","data":{{"customer_id":"{globex}","name":"ACME"}}}}}}"#
+    ));
+    log.push('\n');
+    std::fs::write(&events, log).unwrap();
+
+    let rows: Vec<(String, String)> = table_rows(&stdout(&dir, &["log", "--days", "2"]))
+        .into_iter()
+        .filter(|(path, _)| path.ends_with("/dev"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].0.eq_ignore_ascii_case("acme/website/dev"),
+        "{rows:?}"
+    );
+    assert_eq!(rows[0].1, "01:30", "{rows:?}");
+
+    let list = stdout(&dir, &["list"]);
+    assert_eq!(
+        list.lines().filter(|l| l.starts_with("* ")).count(),
+        2,
+        "{list}"
+    );
+}
+
+#[test]
 fn log_by_project_and_customer_shows_one_row_per_element_sorted_ignoring_case() {
     let dir = tempdir().unwrap();
     seed_grouped(&dir);

@@ -57,16 +57,19 @@ impl CommandList {
             return Ok(());
         }
 
-        let path_at = |id| store.activity_names(id).path(level);
+        // Paths are compared ignoring case, as names are, so every element whose path collided
+        // in a merged log is marked alike.
+        let path_at = |id| store.activity_names(id).path(level).to_ascii_lowercase();
         let current = store.session().map(|s| path_at(&s.activity_id));
         let last = store.last_activity().map(path_at);
 
         for l in &listed {
             let tag = if l.archived { " (archived)" } else { "" };
             let path = &l.path;
-            if current.as_ref() == Some(path) {
+            let key = Some(path.to_ascii_lowercase());
+            if current == key {
                 println!("* {}{tag}", path.bold().green());
-            } else if last.as_ref() == Some(path) {
+            } else if last == key {
                 println!("- {}{tag}", path.bold());
             } else {
                 println!("  {path}{tag}");

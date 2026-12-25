@@ -63,7 +63,7 @@ pub(crate) struct Report<'a> {
     /// The Days in the window, in order.
     days: Vec<NaiveDate>,
 
-    /// One row per element at the grouping level, sorted by path ignoring case. Only elements
+    /// One row per path at the grouping level, ignoring case, sorted the same way. Only elements
     /// with time in the window, or holding the open Session's Local Activity, have a row.
     rows: Vec<Row>,
 
@@ -128,25 +128,38 @@ impl<'a> Report<'a> {
         let session_path = session.map(|s| path(&s.activity_id));
 
         // Round each Local Activity's cells first, then sum them into the row of the element
-        // they belong to at the grouping level.
+        // they belong to at the grouping level. Rows are keyed by path ignoring case, as names
+        // are compared, so paths that collided in a merged log share one row, shown by the path
+        // that sorts first.
+        let mut shown: BTreeMap<String, String> = BTreeMap::new();
         let mut grouped: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
         for (id, cells) in raw {
             let rounded: Vec<Duration> = cells
                 .into_iter()
                 .map(|c| TimeDuration::new(c, mode).rounded())
                 .collect();
-            add_cells(&mut grouped, path(&id), &rounded);
+            let path = path(&id);
+            let key = path.to_ascii_lowercase();
+            shown
+                .entry(key.clone())
+                .and_modify(|p| {
+                    if path < *p {
+                        p.clone_from(&path);
+                    }
+                })
+                .or_insert(path);
+            add_cells(&mut grouped, key, &rounded);
         }
 
-        let mut rows: Vec<Row> = grouped
+        let session_key = session_path.map(|p| p.to_ascii_lowercase());
+        let rows: Vec<Row> = grouped
             .into_iter()
-            .map(|(path, cells)| Row {
-                is_session: session_path.as_ref() == Some(&path),
-                path,
+            .map(|(key, cells)| Row {
+                is_session: session_key.as_ref() == Some(&key),
+                path: shown.remove(&key).unwrap_or(key),
                 cells,
             })
             .collect();
-        rows.sort_by_cached_key(|r| r.path.to_ascii_lowercase());
 
         Self {
             days,
