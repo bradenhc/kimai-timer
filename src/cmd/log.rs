@@ -5,8 +5,8 @@
 //! The command builds a [`Report`] over a configurable window of days ending today (by default just
 //! today) and renders it in one of three formats: a human-readable table, raw one-line records, or
 //! JSONL. Deciding what time falls on which day, and rounding it, belongs to the Report; this module
-//! only resolves project names and prints. The table highlights the project currently being worked
-//! in green.
+//! only resolves Activity Paths and prints. The table has one row per Local Activity, labelled by
+//! Activity Path and sorted ignoring case, and highlights the Local Session's row in green.
 
 use std::ops::RangeInclusive;
 
@@ -19,7 +19,7 @@ use tabled::builder::Builder;
 use tabled::settings::Style;
 
 use crate::report::Report;
-use crate::store::{Interval, ProjectId, RoundingMode, Store};
+use crate::store::{ActivityId, Interval, RoundingMode, Store};
 
 /// Arguments and flags for the `kt log` subcommand.
 ///
@@ -103,7 +103,7 @@ impl CommandLog {
         (today - Duration::days(i64::from(days) - 1))..=today
     }
 
-    /// Prints each interval as a single human-readable line: `<project> <start> - <end> (HH:MM)`.
+    /// Prints each interval as a single human-readable line: `<path> <start> - <end> (HH:MM)`.
     ///
     fn log_raw(store: &Store, intervals: &[&Interval]) {
         let fmt = "%Y-%m-%d %H:%M:%S";
@@ -115,7 +115,7 @@ impl CommandLog {
 
             println!(
                 "{} {} - {} ({:02}:{:02})",
-                Self::project_name(store, &interval.project_id),
+                store.activity_path(&interval.activity_id),
                 local_start.format(fmt),
                 local_end.format(fmt),
                 dur.num_hours(),
@@ -131,12 +131,13 @@ impl CommandLog {
     ///
     fn log_json(store: &Store, intervals: &[&Interval]) {
         for interval in intervals {
+            let path = store.activity_path(&interval.activity_id);
+            let mut segments = path.split('/');
+            let mut next = || segments.next().unwrap_or_default();
             let record = IntervalRecord {
-                id: interval.id.to_string(),
-                project: ProjectRecord {
-                    id: interval.project_id.to_string(),
-                    name: store.project(&interval.project_id).map(|p| p.name.as_str()),
-                },
+                customer: next(),
+                project: next(),
+                activity: next(),
                 start: interval.start.timestamp(),
                 end: interval.end.timestamp(),
             };
@@ -145,11 +146,11 @@ impl CommandLog {
         }
     }
 
-    /// Renders a human-readable table of project durations grouped by day.
+    /// Renders a human-readable table of Local Activity durations grouped by day.
     ///
     /// Prints a helpful hint and returns early when there is nothing to show. When the window spans
-    /// more than one day, an extra TOTAL column is appended on the right for per-project and grand
-    /// totals. The current project's row and its non-zero cells are highlighted green to distinguish
+    /// more than one day, an extra TOTAL column is appended on the right for per-activity and grand
+    /// totals. The Local Session's row and its non-zero cells are highlighted green to distinguish
     /// in-progress time from completed intervals.
     ///
     fn log_table(store: &Store, report: &Report) {
@@ -169,7 +170,7 @@ impl CommandLog {
         }
         builder.push_record(header);
 
-        let mut header = vec!["PROJECT".bold().to_string()];
+        let mut header = vec!["ACTIVITY".bold().to_string()];
         for day in days {
             header.push(day.format("%-m/%-d").to_string().bold().to_string());
         }
@@ -178,14 +179,16 @@ impl CommandLog {
         }
         builder.push_record(header);
 
-        // Rows are ordered by project name rather than by ID so the table reads the same way the
-        // user thinks about their projects.
-        let mut rows: Vec<_> = report.rows().collect();
-        rows.sort_by_cached_key(|(id, _)| Self::project_name(store, id));
+        // Rows are ordered by Activity Path, ignoring case, rather than by ID so the table reads
+        // the same way the user thinks about their work.
+        let mut rows: Vec<(&ActivityId, &[Duration], String)> = report
+            .rows()
+            .map(|(id, cells)| (id, cells, store.activity_path(id)))
+            .collect();
+        rows.sort_by_cached_key(|(_, _, path)| path.to_ascii_lowercase());
 
-        for (project_id, cells) in rows {
-            let is_current = report.session_project() == Some(project_id);
-            let name = Self::project_name(store, project_id);
+        for (activity_id, cells, name) in rows {
+            let is_current = report.session_activity() == Some(activity_id);
 
             let mut row = vec![if is_current {
                 name.green().to_string()
@@ -205,7 +208,7 @@ impl CommandLog {
 
             if show_multiday_totals {
                 row.push(
-                    Self::format_duration(&report.project_total(project_id), None)
+                    Self::format_duration(&report.activity_total(activity_id), None)
                         .italic()
                         .to_string(),
                 );
@@ -245,7 +248,7 @@ impl CommandLog {
                 "{}",
                 format!(
                     " current: {} (started {local_start})",
-                    Self::project_name(store, &session.project_id)
+                    store.activity_path(&session.activity_id)
                 )
                 .green()
             );
@@ -260,14 +263,6 @@ impl CommandLog {
         println!();
         println!("No time recorded in this window: use `kt in` and `kt out` to track your time");
         println!();
-    }
-
-    /// Resolves a project name for display, degrading rather than failing on an unknown reference.
-    ///
-    fn project_name(store: &Store, id: &ProjectId) -> String {
-        store
-            .project(id)
-            .map_or_else(|| String::from("<unknown>"), |p| p.name.to_string())
     }
 
     /// Formats a `Duration` as `HH:MM`, optionally applying a terminal color.
@@ -307,32 +302,24 @@ fn parse_days(s: &str) -> Result<u32, String> {
     u32::try_from(days).map_err(|_| format!("must be at most {MAX_DAYS}"))
 }
 
-/// One interval as emitted by `--json`.
+/// One interval as emitted by `--json`. It carries names, never IDs.
 ///
 #[derive(Serialize)]
 struct IntervalRecord<'a> {
-    /// The ID of the event that created the interval.
-    id: String,
+    /// The name of the Local Customer the work belongs to.
+    customer: &'a str,
 
-    /// The project the work belongs to.
-    project: ProjectRecord<'a>,
+    /// The name of the Local Project the work belongs to.
+    project: &'a str,
+
+    /// The name of the Local Activity the work belongs to.
+    activity: &'a str,
 
     /// Start of the interval, as seconds since the UNIX epoch.
     start: i64,
 
     /// End of the interval, as seconds since the UNIX epoch.
     end: i64,
-}
-
-/// The project an emitted interval belongs to.
-///
-#[derive(Serialize)]
-struct ProjectRecord<'a> {
-    /// The project's stable ID.
-    id: String,
-
-    /// The project's name, or `null` when the store has no record of it.
-    name: Option<&'a str>,
 }
 
 // -------------------------------------------------------------------------------------------------

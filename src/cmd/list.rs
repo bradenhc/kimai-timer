@@ -1,9 +1,10 @@
 // Copyright (c) 2026 Braden Hitchcock - MIT License (see LICENSE file for details)
 
-//! Implements the `kt list` subcommand for displaying all known projects.
+//! Implements the `kt list` subcommand for displaying every Local Activity.
 //!
-//! The project currently being worked is marked with `*` (green), and the project the last session
-//! closed on is marked with `-`, giving a quick visual overview of session state at a glance.
+//! Prints one full Activity Path per line, sorted ignoring case. The Local Session's Local Activity
+//! is marked with `*` (green), and the Last Local Activity with `-`, giving a quick overview of
+//! where you are at a glance.
 
 use anyhow::Result;
 use clap::Parser;
@@ -18,30 +19,30 @@ use crate::store::Store;
 pub(crate) struct CommandList {}
 
 impl CommandList {
-    /// Prints all projects, marking the current one with `*` and the last one with `-`.
+    /// Prints every Activity Path, marking the current one with `*` and the last one with `-`.
     ///
     /// Returns `Result` even though nothing here can fail, so that every command shares one
     /// signature and `main` can dispatch to them uniformly.
     ///
     #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
     pub(crate) fn execute(self, store: &Store) -> Result<()> {
-        if store.projects().is_empty() {
-            println!("Project set is empty");
+        let activities = store.activities();
+
+        if activities.is_empty() {
+            println!("No activities yet: create one with `kt new customer/project/activity`");
             return Ok(());
         }
 
-        let current = store.session().map(|s| s.project_id.clone());
-        let last = store.last_project().map(|p| p.id.clone());
+        let current = store.session().map(|s| &s.activity_id);
+        let last = store.last_activity();
 
-        for project in store.projects().list() {
-            let name = project.name.as_str();
-
-            if current.as_ref() == Some(&project.id) {
-                println!("* {}", name.bold().green());
-            } else if last.as_ref() == Some(&project.id) {
-                println!("- {}", name.bold());
+        for (id, path) in &activities {
+            if current == Some(id) {
+                println!("* {}", path.bold().green());
+            } else if last == Some(id) {
+                println!("- {}", path.bold());
             } else {
-                println!("  {name}");
+                println!("  {path}");
             }
         }
 

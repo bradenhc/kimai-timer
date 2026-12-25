@@ -5,7 +5,7 @@
 //! Each command is implemented inside of a submodule for maintainability. This module also holds
 //! what several commands share when describing an Overlap to the user: a write the store refused
 //! ([`OverlapError`]) or a closed session that ran into recorded time. Each period is named by its
-//! project (or `<unknown>`), start and end in local time, listed in order of start.
+//! Activity Path (or a placeholder path), start and end in local time, listed in order of start.
 
 mod add;
 mod r#in;
@@ -28,7 +28,7 @@ use std::fmt::Write;
 use anyhow::Error;
 use chrono::{DateTime, Local, Utc};
 
-use crate::store::{Interval, OverlapError, ProjectId, Session, Store};
+use crate::store::{Interval, OverlapError, Session, Store};
 
 /// The format used to show a recorded time in local time.
 const LOCAL_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
@@ -41,16 +41,8 @@ fn local(at: DateTime<Utc>) -> String {
         .to_string()
 }
 
-/// Resolves a project name for display, degrading rather than failing on an unknown reference.
-///
-fn project_name(store: &Store, id: &ProjectId) -> String {
-    store
-        .project(id)
-        .map_or_else(|| String::from("<unknown>"), |p| p.name.to_string())
-}
-
-/// Lists periods of work one per line, in order of start, each with its project, start and end
-/// in local time. The open session, if given, is listed as running until now.
+/// Lists periods of work one per line, in order of start, each with its Activity Path, start and
+/// end in local time. The open session, if given, is listed as running until now.
 ///
 /// Every period is named precisely, because until intervals can be corrected with `kt` the only
 /// way to fix an Overlap is to find it in the event log by hand.
@@ -61,7 +53,7 @@ fn describe_periods(store: &Store, intervals: &[Interval], session: Option<&Sess
         .map(|i| {
             let line = format!(
                 "{}: {} - {}",
-                project_name(store, &i.project_id),
+                store.activity_path(&i.activity_id),
                 local(i.start),
                 local(i.end)
             );
@@ -72,7 +64,7 @@ fn describe_periods(store: &Store, intervals: &[Interval], session: Option<&Sess
     if let Some(s) = session {
         let line = format!(
             "{} (open session): {} - now",
-            project_name(store, &s.project_id),
+            store.activity_path(&s.activity_id),
             local(s.start)
         );
         periods.push((s.start, line));

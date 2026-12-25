@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Braden Hitchcock - MIT License (see LICENSE file for details)
 
-//! Builds the Report: how much time each Project received on each Day of a window of Days.
+//! Builds the Report: how much time each Local Activity received on each Day of a window of
+//! Days.
 //!
 //! A [`Report`] is built from plain data (the Intervals, the open Session, the current time, the
 //! window, and a time zone) rather than from the store or the system clock, so that every subtle
@@ -9,28 +10,28 @@
 //!
 //! Each Day is the half-open span from its first instant to the next Day's, in the given time zone.
 //! Only the part of an Interval, or of the open Session up to now, that falls inside a Day counts
-//! toward it. Per ADR-0002, rounding is applied once to each Project's total on a Day, and every
-//! other total is a sum of those rounded values.
+//! toward it. Per ADR-0002, rounding is applied once to each Local Activity's total on a Day, and
+//! every other total is a sum of those rounded values.
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Offset, TimeZone, Utc};
 
-use crate::store::{Interval, ProjectId, RoundingMode, Session, TimeDuration};
+use crate::store::{ActivityId, Interval, RoundingMode, Session, TimeDuration};
 
-/// Time per Project per Day over a window of Days, plus the Intervals that fall in it.
+/// Time per Local Activity per Day over a window of Days, plus the Intervals that fall in it.
 ///
 pub(crate) struct Report<'a> {
     /// The Days in the window, in order.
     days: Vec<NaiveDate>,
 
-    /// Each Project's rounded time on each Day, one cell per Day. Only Projects with time in the
-    /// window, or the open Session's Project, have a row.
-    rows: BTreeMap<ProjectId, Vec<Duration>>,
+    /// Each Local Activity's rounded time on each Day, one cell per Day. Only Local Activities
+    /// with time in the window, or the open Session's Local Activity, have a row.
+    rows: BTreeMap<ActivityId, Vec<Duration>>,
 
-    /// The Project of the open Session, if one is open.
-    session_project: Option<ProjectId>,
+    /// The Local Activity of the open Session, if one is open.
+    session_activity: Option<ActivityId>,
 
     /// Every Interval with any part inside the window, whole and in Event Log order.
     intervals: Vec<&'a Interval>,
@@ -70,21 +71,21 @@ impl<'a> Report<'a> {
             .filter(|i| window.is_some_and(|(start, end)| i.start < *end && i.end > *start))
             .collect();
 
-        let mut raw: BTreeMap<ProjectId, Vec<Duration>> = BTreeMap::new();
+        let mut raw: BTreeMap<ActivityId, Vec<Duration>> = BTreeMap::new();
 
         for interval in intervals {
             let cells = split(interval.start, interval.end, &bounds);
 
             if cells.iter().any(|c| !c.is_zero()) {
-                add_cells(&mut raw, &interval.project_id, &cells);
+                add_cells(&mut raw, &interval.activity_id, &cells);
             }
         }
 
-        // The open Session runs up to now. Its Project keeps a row even when none of that time
-        // falls in the window, so the Project being worked on is always shown.
+        // The open Session runs up to now. Its Local Activity keeps a row even when none of that
+        // time falls in the window, so the Local Activity being worked on is always shown.
         if let Some(session) = session {
             let cells = split(session.start, now, &bounds);
-            add_cells(&mut raw, &session.project_id, &cells);
+            add_cells(&mut raw, &session.activity_id, &cells);
         }
 
         let rows = raw
@@ -101,21 +102,21 @@ impl<'a> Report<'a> {
         Self {
             days,
             rows,
-            session_project: session.map(|s| s.project_id.clone()),
+            session_activity: session.map(|s| s.activity_id.clone()),
             intervals: listed,
         }
     }
 
-    /// Each Project's rounded time on each Day of the window, in Project ID order.
+    /// Each Local Activity's rounded time on each Day of the window, in Local Activity ID order.
     ///
-    pub(crate) fn rows(&self) -> impl Iterator<Item = (&ProjectId, &[Duration])> {
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (&ActivityId, &[Duration])> {
         self.rows.iter().map(|(id, cells)| (id, cells.as_slice()))
     }
 
-    /// One Project's rounded time on each Day, if it has a row.
+    /// One Local Activity's rounded time on each Day, if it has a row.
     ///
     #[cfg(test)]
-    fn row(&self, project: &ProjectId) -> Option<Vec<Duration>> {
+    fn row(&self, project: &ActivityId) -> Option<Vec<Duration>> {
         self.rows.get(project).cloned()
     }
 
@@ -131,7 +132,7 @@ impl<'a> Report<'a> {
         &self.intervals
     }
 
-    /// The time on each Day across all Projects, as the sum of each Project's rounded time.
+    /// The time on each Day across all Local Activities, as the sum of each one's rounded time.
     ///
     pub(crate) fn day_totals(&self) -> Vec<Duration> {
         let mut totals = vec![Duration::zero(); self.days.len()];
@@ -145,28 +146,28 @@ impl<'a> Report<'a> {
         totals
     }
 
-    /// A Project's time across the window, as the sum of its rounded time on each Day.
+    /// A Local Activity's time across the window, as the sum of its rounded time on each Day.
     ///
-    pub(crate) fn project_total(&self, project: &ProjectId) -> Duration {
+    pub(crate) fn activity_total(&self, project: &ActivityId) -> Duration {
         self.rows
             .get(project)
             .map_or_else(Duration::zero, |cells| cells.iter().sum())
     }
 
-    /// All time in the window, as the sum of every Project's rounded time on each Day.
+    /// All time in the window, as the sum of every Local Activity's rounded time on each Day.
     ///
     pub(crate) fn total(&self) -> Duration {
-        self.rows.keys().map(|id| self.project_total(id)).sum()
+        self.rows.keys().map(|id| self.activity_total(id)).sum()
     }
 
-    /// The Project of the open Session, if one is open.
+    /// The Local Activity of the open Session, if one is open.
     ///
-    pub(crate) fn session_project(&self) -> Option<&ProjectId> {
-        self.session_project.as_ref()
+    pub(crate) fn session_activity(&self) -> Option<&ActivityId> {
+        self.session_activity.as_ref()
     }
 
-    /// Whether there is nothing to report: no Project has time in the window and no Session is
-    /// open.
+    /// Whether there is nothing to report: no Local Activity has time in the window and no Session
+    /// is open.
     ///
     pub(crate) fn is_empty(&self) -> bool {
         self.rows.is_empty()
@@ -204,9 +205,9 @@ fn split(start: DateTime<Utc>, end: DateTime<Utc>, bounds: &[DateTime<Utc>]) -> 
         .collect()
 }
 
-/// Adds one span's per-Day time to a Project's row, creating the row on first use.
+/// Adds one span's per-Day time to a Local Activity's row, creating the row on first use.
 ///
-fn add_cells(rows: &mut BTreeMap<ProjectId, Vec<Duration>>, id: &ProjectId, cells: &[Duration]) {
+fn add_cells(rows: &mut BTreeMap<ActivityId, Vec<Duration>>, id: &ActivityId, cells: &[Duration]) {
     let row = rows
         .entry(id.clone())
         .or_insert_with(|| vec![Duration::zero(); cells.len()]);
@@ -228,6 +229,10 @@ mod tests {
 
     use super::*;
     use crate::store::EventId;
+
+    fn activity() -> ActivityId {
+        ActivityId::from(EventId::new())
+    }
 
     /// A zone west of UTC, so a Day's boundaries never coincide with UTC midnight.
     fn tz() -> FixedOffset {
@@ -251,10 +256,10 @@ mod tests {
         local_on(&tz(), day(d), hh, mm)
     }
 
-    fn interval(project: &ProjectId, start: DateTime<Utc>, end: DateTime<Utc>) -> Interval {
+    fn interval(project: &ActivityId, start: DateTime<Utc>, end: DateTime<Utc>) -> Interval {
         Interval {
-            id: EventId::new(),
-            project_id: project.clone(),
+            id: EventId::new().into(),
+            activity_id: project.clone(),
             start,
             end,
         }
@@ -278,7 +283,7 @@ mod tests {
 
     #[test]
     fn interval_inside_one_day_counts_toward_that_day() {
-        let p = ProjectId::new();
+        let p = activity();
         let intervals = [interval(&p, at(2, 9, 0), at(2, 10, 30))];
 
         let report = report(&intervals, None);
@@ -288,7 +293,7 @@ mod tests {
 
     #[test]
     fn interval_crossing_midnight_is_split_between_days() {
-        let p = ProjectId::new();
+        let p = activity();
         let intervals = [interval(&p, at(1, 23, 0), at(2, 1, 30))];
 
         let report = report(&intervals, None);
@@ -298,7 +303,7 @@ mod tests {
 
     #[test]
     fn interval_starting_before_the_window_counts_only_inside_it() {
-        let p = ProjectId::new();
+        let p = activity();
         let intervals = [interval(&p, at(1, 0, 0) - Duration::hours(2), at(1, 2, 0))];
 
         let report = report(&intervals, None);
@@ -309,7 +314,7 @@ mod tests {
 
     #[test]
     fn interval_after_the_window_is_ignored() {
-        let p = ProjectId::new();
+        let p = activity();
         let intervals = [interval(&p, at(4, 9, 0), at(4, 17, 0))];
 
         let report = report(&intervals, None);
@@ -321,7 +326,7 @@ mod tests {
 
     #[test]
     fn interval_ending_after_the_window_counts_only_inside_it() {
-        let p = ProjectId::new();
+        let p = activity();
         let intervals = [interval(&p, at(3, 23, 0), at(4, 1, 0))];
 
         let report = report(&intervals, None);
@@ -332,7 +337,7 @@ mod tests {
 
     #[test]
     fn intervals_touching_the_window_edges_are_left_out() {
-        let p = ProjectId::new();
+        let p = activity();
         let intervals = [
             interval(&p, at(1, 0, 0) - Duration::hours(1), at(1, 0, 0)),
             interval(&p, at(4, 0, 0), at(4, 1, 0)),
@@ -346,19 +351,19 @@ mod tests {
 
     #[test]
     fn open_session_counts_up_to_now() {
-        let p = ProjectId::new();
+        let p = activity();
         let session = Session::new(p.clone(), at(3, 10, 0));
 
         let report = report(&[], Some(&session));
 
         assert_eq!(report.row(&p), Some(vec![mins(0), mins(0), mins(120)]));
-        assert_eq!(report.session_project(), Some(&p));
+        assert_eq!(report.session_activity(), Some(&p));
         assert_eq!(report.intervals().len(), 0);
     }
 
     #[test]
     fn open_session_started_before_the_window_counts_only_inside_it() {
-        let p = ProjectId::new();
+        let p = activity();
         let session = Session::new(p.clone(), at(1, 0, 0) - Duration::hours(5));
 
         let report = report(&[], Some(&session));
@@ -371,7 +376,7 @@ mod tests {
 
     #[test]
     fn open_session_adds_to_the_same_projects_intervals() {
-        let p = ProjectId::new();
+        let p = activity();
         let intervals = [interval(&p, at(3, 8, 0), at(3, 9, 0))];
         let session = Session::new(p.clone(), at(3, 11, 0));
 
@@ -382,7 +387,7 @@ mod tests {
 
     #[test]
     fn open_session_starting_after_now_contributes_nothing_but_keeps_its_row() {
-        let p = ProjectId::new();
+        let p = activity();
         let session = Session::new(p.clone(), at(3, 13, 0));
 
         let report = report(&[], Some(&session));
@@ -402,7 +407,7 @@ mod tests {
 
     #[test]
     fn window_without_days_is_empty() {
-        let p = ProjectId::new();
+        let p = activity();
         let intervals = [interval(&p, at(2, 9, 0), at(2, 10, 0))];
 
         let report = Report::build(
@@ -421,7 +426,7 @@ mod tests {
 
     #[test]
     fn degenerate_intervals_contribute_nothing() {
-        let p = ProjectId::new();
+        let p = activity();
         let intervals = [
             interval(&p, at(2, 10, 0), at(2, 9, 0)),
             interval(&p, at(2, 10, 0), at(2, 10, 0)),
@@ -436,9 +441,9 @@ mod tests {
     }
 
     #[test]
-    fn each_projects_total_for_a_day_is_rounded_once_and_totals_add_rounded_cells() {
+    fn each_activitys_total_for_a_day_is_rounded_once_and_totals_add_rounded_cells() {
         let secs = Duration::seconds;
-        let (a, b) = (ProjectId::new(), ProjectId::new());
+        let (a, b) = (activity(), activity());
         let intervals = [
             // A has 61s + 10s = 71s on the 2nd: one rounding gives 72s, rounding each gives 108s.
             interval(&a, at(2, 9, 0), at(2, 9, 0) + secs(61)),
@@ -452,14 +457,14 @@ mod tests {
         assert_eq!(report.row(&a), Some(vec![secs(0), secs(72), secs(36)]));
         assert_eq!(report.row(&b), Some(vec![secs(0), secs(36), secs(0)]));
         assert_eq!(report.day_totals(), vec![secs(0), secs(108), secs(36)]);
-        assert_eq!(report.project_total(&a), secs(108));
-        assert_eq!(report.project_total(&b), secs(36));
+        assert_eq!(report.activity_total(&a), secs(108));
+        assert_eq!(report.activity_total(&b), secs(36));
         assert_eq!(report.total(), secs(144));
     }
 
     #[test]
     fn classic_rounding_mode_is_applied() {
-        let p = ProjectId::new();
+        let p = activity();
         let intervals = [interval(&p, at(2, 9, 0), at(2, 9, 4))];
 
         let report = Report::build(
@@ -481,7 +486,7 @@ mod tests {
 
     /// Reports one whole Day, using an Interval from noon the Day before to noon the Day after.
     fn whole_day(tz: Tz, (y, m, d): (i32, u32, u32)) -> Option<Vec<Duration>> {
-        let p = ProjectId::new();
+        let p = activity();
         let date = NaiveDate::from_ymd_opt(y, m, d).unwrap();
         let start = local_on(&tz, date.pred_opt().unwrap(), 12, 0);
         let end = local_on(&tz, date.succ_opt().unwrap(), 12, 0);
@@ -525,7 +530,7 @@ mod tests {
 
     #[test]
     fn interval_across_a_dst_change_counts_real_time() {
-        let p = ProjectId::new();
+        let p = activity();
         // 23:00 to 03:30 on the clock, but 02:00-03:00 never happened.
         let intervals = [interval(
             &p,

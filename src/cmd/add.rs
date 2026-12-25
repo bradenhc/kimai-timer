@@ -2,8 +2,8 @@
 
 //! Implements the `kt add` subcommand for manually inserting time intervals.
 //!
-//! Used primarily to amend missed or incorrectly tracked sessions. The command prompts for a
-//! project, start date/time, and stop date/time, then appends the resulting interval to the event
+//! Used primarily to record work that was not tracked. The command prompts for a Local Activity,
+//! start date/time, and stop date/time, then appends the resulting Local Interval to the event
 //! log. By default, future dates and times are restricted so accidental future entries cannot be
 //! created; pass `--future` to bypass this when pre-entering known events like PTO or holidays.
 
@@ -14,15 +14,15 @@ use colored::Colorize;
 use inquire::{DateSelect, Select};
 
 use crate::cmd::explain_overlap;
-use crate::store::{Project, Store};
+use crate::store::Store;
 
 /// Arguments for the `kt add` subcommand.
 ///
 #[derive(Debug, Parser)]
 #[command(help_template = crate::HELP_TEMPLATE_OPT_ARG, styles = crate::STYLES)]
 pub(crate) struct CommandAdd {
-    /// The project to add an interval for (must have been previously created with `new`).
-    project: Option<String>,
+    /// The full Activity Path to add an interval for (must have been created with `new`).
+    path: Option<String>,
 
     /// Allow selecting dates and times in the future (e.g. for pre-entering PTO or holidays).
     #[arg(long, short)]
@@ -46,33 +46,28 @@ pub(crate) struct CommandAdd {
 }
 
 impl CommandAdd {
-    /// Runs the add flow: selects a project, prompts for start/stop date+time, saves the interval.
+    /// Runs the add flow: selects a Local Activity, prompts for start/stop date+time, saves the
+    /// interval.
     ///
     /// Snapshots the current local time once at entry so all pickers share a consistent "now"
     /// boundary. When `--future` is not set, the date pickers are capped at today and the time
     /// pickers are filtered to only show times at or before the current time when today is selected.
     ///
     pub(crate) fn execute(self, store: &mut Store) -> Result<()> {
-        // Resolve the project to an owned ID before writing: the lookup borrows the store, and
-        // recording the interval needs it mutably.
-        let (project_id, project_name) = {
-            let project = if let Some(p) = self.project {
-                store
-                    .projects()
-                    .get_by_name(&p)
-                    .ok_or_else(|| anyhow!("no known project named '{p}'"))?
-            } else {
-                let known: Vec<&Project> = store.projects().list().collect();
+        let activity_id = if let Some(path) = self.path {
+            store.resolve_activity(&path)?
+        } else {
+            let mut known = store.activities();
 
-                if known.is_empty() {
-                    bail!("no projects exist: create one with `kt new`");
-                }
+            if known.is_empty() {
+                bail!("no activities exist: create one with `kt new`");
+            }
 
-                Select::new("Project?   ", known).prompt()?
-            };
-
-            (project.id.clone(), project.name.to_string())
+            let paths: Vec<String> = known.iter().map(|(_, p)| p.clone()).collect();
+            let chosen = Select::new("Activity?  ", paths).raw_prompt()?.index;
+            known.swap_remove(chosen).0
         };
+        let activity_path = store.activity_path(&activity_id);
 
         let now_local = Local::now();
         let today = now_local.date_naive();
@@ -104,14 +99,14 @@ impl CommandAdd {
         }
 
         // Recorded times are never rounded (ADR-0002), so neither is the duration reported here.
-        let duration = match store.add_interval(project_id, start, stop) {
+        let duration = match store.add_interval(activity_id, start, stop) {
             Ok(interval) => interval.duration(),
             Err(e) => return Err(explain_overlap(store, e, "cannot add interval", None)),
         };
 
         println!(
             "Added interval for {}: {start_time} -> {stop_time} ({:02}:{:02})",
-            project_name.green(),
+            activity_path.green(),
             duration.num_hours(),
             duration.num_minutes() % 60
         );

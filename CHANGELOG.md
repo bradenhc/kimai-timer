@@ -8,7 +8,27 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Work has three levels, like Kimai: a customer has projects, and a project has
+  activities. Time is tracked against an activity, named by its full path,
+  `customer/project/activity`.
+- `kt new acme/website/dev` creates the activity along with any missing customer
+  and project, printing one line for each thing it created.
+  `kt new --customer <name>` and `kt new --project <customer/project>` create
+  just that element.
+
 ### Changed
+
+- Names must start with an ASCII letter, contain only ASCII letters, digits,
+  `-`, `_` and `.`, and be 2 to 150 characters long. They are compared ignoring
+  case and must be unique among their siblings.
+- `kt in`, `kt add`, `kt list` and `kt log` use full activity paths instead of
+  project names. `kt list` and `kt log` sort them ignoring case.
+- `kt log --json` records carry `customer`, `project` and `activity` names
+  instead of IDs.
+- `kt` writes a new version of the event log. Time on an activity the log does
+  not know is still reported, under `<unknown>/<unknown>/<unknown>`.
 
 - `kt add` reports the exact duration of the interval it added, instead of
   rounding it. Rounding now happens only in `kt log`.
@@ -30,6 +50,12 @@ and this project adheres to
   fall at least partly within them.
 - `kt log --days` rejects values below 1 or above 36525 (a century) with a clear
   error instead of crashing.
+
+### Removed
+
+- Event logs written by 0.5.0 and earlier, which recorded flat projects, are no
+  longer read or migrated. `kt` skips their events with one warning: move
+  `events.jsonl` aside to start a fresh log.
 
 ## [0.5.0] - 2026-09-03
 

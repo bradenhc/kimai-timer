@@ -1,9 +1,9 @@
 // Copyright (c) 2026 Braden Hitchcock - MIT License (see LICENSE file for details)
 
-//! Implements the `kt switch` subcommand for toggling between the current and last projects.
+//! Implements the `kt switch` subcommand for toggling between the current and last Local Activity.
 //!
-//! Punches in to the Last Project, which implicitly punches out of the current one via
-//! [`CommandIn`].
+//! Punches in to the Last Local Activity, which Switches out of the current one in the same append
+//! via [`CommandIn`].
 
 use anyhow::{Result, bail};
 use clap::Parser;
@@ -18,18 +18,18 @@ use crate::store::Store;
 pub(crate) struct CommandSwitch {}
 
 impl CommandSwitch {
-    /// Punches in to the last project, which implicitly punches out of the current one.
+    /// Punches in to the Last Local Activity, which punches out of the current one.
     ///
     #[allow(clippy::unused_self)]
     pub(crate) fn execute(self, store: &mut Store) -> Result<()> {
         if store.session().is_none() {
-            bail!("no current project to switch from");
+            bail!("no current activity to switch from");
         }
 
-        let Some(last) = store.last_project() else {
-            bail!("no last project to switch to");
+        let Some(last) = store.last_activity().cloned() else {
+            bail!("no last activity to switch to");
         };
 
-        CommandIn::for_project(last.name.to_string()).execute(store)
+        CommandIn::punch_in(store, last)
     }
 }

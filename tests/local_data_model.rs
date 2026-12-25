@@ -1,0 +1,308 @@
+// Copyright (c) 2026 Braden Hitchcock - MIT License (see LICENSE file for details)
+
+//! Integration tests for the Local data model as the `kt` binary presents it: creating Local
+//! Customers, Projects and Activities with `new`, tracking time on full Activity Paths, and how
+//! `list` and `log` show them.
+
+use assert_cmd::Command;
+use tempfile::{TempDir, tempdir};
+
+/// Runs `kt` against an isolated store directory, without color.
+fn kt(dir: &TempDir, args: &[&str]) -> assert_cmd::assert::Assert {
+    Command::cargo_bin("kt")
+        .unwrap()
+        .env("NO_COLOR", "1")
+        .args(["--data-dir", dir.path().to_str().unwrap()])
+        .args(args)
+        .assert()
+}
+
+/// Runs `kt`, expecting success, and returns its standard output.
+fn stdout(dir: &TempDir, args: &[&str]) -> String {
+    let out = kt(dir, args).success();
+    String::from_utf8(out.get_output().stdout.clone()).unwrap()
+}
+
+/// Returns everything a run printed: errors and warnings go through the log formatter, which
+/// writes to standard output.
+fn printed(out: &assert_cmd::assert::Assert) -> String {
+    let out = out.get_output();
+    String::from_utf8([out.stdout.clone(), out.stderr.clone()].concat()).unwrap()
+}
+
+/// Runs `kt`, expecting failure, and returns everything it printed.
+fn failure(dir: &TempDir, args: &[&str]) -> String {
+    printed(&kt(dir, args).failure())
+}
+
+/// Returns the number of lines in the Event Log.
+fn log_lines(dir: &TempDir) -> usize {
+    std::fs::read_to_string(dir.path().join("events.jsonl")).map_or(0, |s| s.lines().count())
+}
+
+/// Yesterday's date, so added intervals are never in the future whatever the time of day.
+fn yesterday() -> String {
+    (chrono::Local::now().date_naive() - chrono::Duration::days(1)).to_string()
+}
+
+/// Adds an interval yesterday from `start` to `end` (HH:MM).
+fn add(dir: &TempDir, path: &str, start: &str, end: &str) {
+    let day = yesterday();
+    kt(
+        dir,
+        &[
+            "add",
+            path,
+            "--start-date",
+            &day,
+            "--start-time",
+            start,
+            "--stop-date",
+            &day,
+            "--stop-time",
+            end,
+        ],
+    )
+    .success();
+}
+
+#[test]
+fn new_creates_missing_ancestors_and_prints_a_line_for_each() {
+    let dir = tempdir().unwrap();
+
+    assert_eq!(
+        stdout(&dir, &["new", "acme/website/dev"]),
+        "Created customer acme\nCreated project acme/website\nCreated activity acme/website/dev\n"
+    );
+    assert_eq!(log_lines(&dir), 3);
+
+    assert_eq!(
+        stdout(&dir, &["new", "acme/website/qa"]),
+        "Created activity acme/website/qa\n"
+    );
+}
+
+#[test]
+fn new_customer_and_new_project_create_only_that_element() {
+    let dir = tempdir().unwrap();
+
+    assert_eq!(
+        stdout(&dir, &["new", "--customer", "acme"]),
+        "Created customer acme\n"
+    );
+    assert_eq!(
+        stdout(&dir, &["new", "--project", "acme/website"]),
+        "Created project acme/website\n"
+    );
+
+    assert!(stdout(&dir, &["list"]).starts_with("No activities"));
+}
+
+#[test]
+fn new_refuses_an_existing_target_ignoring_case() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+
+    let err = failure(&dir, &["new", "ACME/website/Dev"]);
+    assert!(
+        err.contains("activity 'acme/website/dev' already exists"),
+        "{err}"
+    );
+
+    let err = failure(&dir, &["new", "--project", "Acme/Website"]);
+    assert!(
+        err.contains("project 'acme/website' already exists"),
+        "{err}"
+    );
+
+    let err = failure(&dir, &["new", "--customer", "acme"]);
+    assert!(err.contains("customer 'acme' already exists"), "{err}");
+
+    assert_eq!(log_lines(&dir), 3);
+}
+
+#[test]
+fn new_refuses_a_partial_path_and_invalid_names() {
+    let dir = tempdir().unwrap();
+    let long = format!("acme/website/{}", "d".repeat(151));
+
+    for (path, why) in [
+        ("website/dev", "expected customer/project/activity"),
+        ("dev", "expected customer/project/activity"),
+        ("acme/web site/dev", "may only contain"),
+        ("acme/website/2dev", "must start with an ASCII letter"),
+        ("acme/website/d", "2 to 150 characters"),
+        (long.as_str(), "2 to 150 characters"),
+    ] {
+        let err = failure(&dir, &["new", path]);
+        assert!(err.contains(why), "{path}: {err}");
+    }
+
+    let err = failure(&dir, &["new", "--customer", "acme/website"]);
+    assert!(err.contains("cannot contain '/'"), "{err}");
+
+    assert!(!dir.path().join("events.jsonl").exists());
+}
+
+#[test]
+fn new_needs_a_target() {
+    let dir = tempdir().unwrap();
+
+    kt(&dir, &["new"]).failure();
+    kt(&dir, &["new", "acme/website/dev", "--customer", "acme"]).failure();
+}
+
+#[test]
+fn two_projects_can_each_have_a_dev_activity() {
+    let dir = tempdir().unwrap();
+
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["new", "acme/app/dev"]).success();
+
+    assert_eq!(
+        stdout(&dir, &["list"]),
+        "  acme/app/dev\n  acme/website/dev\n"
+    );
+}
+
+#[test]
+fn list_is_sorted_ignoring_case_and_marks_the_session_and_the_last_activity() {
+    let dir = tempdir().unwrap();
+    for path in ["globex/app/ops", "Acme/website/qa", "acme/website/Dev"] {
+        kt(&dir, &["new", path]).success();
+    }
+
+    kt(&dir, &["in", "acme/website/qa"]).success();
+    kt(&dir, &["in", "acme/website/dev"]).success();
+
+    assert_eq!(
+        stdout(&dir, &["list"]),
+        "* Acme/website/Dev\n- Acme/website/qa\n  globex/app/ops\n"
+    );
+}
+
+#[test]
+fn in_out_and_switch_work_on_full_activity_paths() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["new", "acme/website/qa"]).success();
+
+    assert_eq!(
+        stdout(&dir, &["in", "acme/website/dev"]),
+        "Punched in to acme/website/dev\n"
+    );
+    assert_eq!(
+        stdout(&dir, &["in", "Acme/Website/QA"]),
+        "Punched out of acme/website/dev\nPunched in to acme/website/qa\n"
+    );
+
+    // The Switch closed one session and opened the next in a single append.
+    let before = log_lines(&dir);
+    assert_eq!(
+        stdout(&dir, &["switch"]),
+        "Punched out of acme/website/qa\nPunched in to acme/website/dev\n"
+    );
+    assert_eq!(log_lines(&dir), before + 2);
+
+    assert!(stdout(&dir, &["out"]).starts_with("Punched out of acme/website/dev: "));
+
+    // With no path, `in` resumes the Last Local Activity.
+    assert_eq!(stdout(&dir, &["in"]), "Punched in to acme/website/dev\n");
+}
+
+#[test]
+fn log_shows_one_row_per_activity_path_sorted_ignoring_case() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "globex/app/ops"]).success();
+    kt(&dir, &["new", "Acme/website/qa"]).success();
+    kt(&dir, &["new", "acme/website/Dev"]).success();
+    add(&dir, "globex/app/ops", "09:00", "10:00");
+    add(&dir, "acme/website/qa", "10:00", "10:30");
+    add(&dir, "acme/website/dev", "11:00", "11:15");
+
+    let table = stdout(&dir, &["log", "--days", "2"]);
+
+    let rows: Vec<&str> = table
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("ACTIVITY") && l.contains('/'))
+        .collect();
+    assert_eq!(rows.len(), 3, "{table}");
+    assert!(rows[0].starts_with("Acme/website/Dev"), "{table}");
+    assert!(rows[1].starts_with("Acme/website/qa"), "{table}");
+    assert!(rows[2].starts_with("globex/app/ops"), "{table}");
+    assert!(table.contains("ACTIVITY"), "{table}");
+}
+
+#[test]
+fn raw_log_leads_with_the_activity_path_and_json_has_names_but_no_ids() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    add(&dir, "acme/website/dev", "09:00", "10:00");
+
+    let raw = stdout(&dir, &["log", "--days", "2", "--raw"]);
+    assert!(raw.starts_with("acme/website/dev "), "{raw}");
+
+    let json = stdout(&dir, &["log", "--days", "2", "--json"]);
+    let record: serde_json::Value = serde_json::from_str(json.trim()).unwrap();
+    let keys: Vec<&String> = record.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["activity", "customer", "end", "project", "start"]);
+    assert_eq!(record["customer"], "acme");
+    assert_eq!(record["project"], "website");
+    assert_eq!(record["activity"], "dev");
+}
+
+#[test]
+fn a_v1_log_opens_with_one_summary_warning_and_is_ignored() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("events.jsonl"),
+        concat!(
+            r#"{"v":1,"id":"e1","ts":1000,"event":{"type":"ProjectCreated","data":{"project_id":"p1","name":"alpha"}}}"#,
+            "\n",
+            r#"{"v":1,"id":"e2","ts":2000,"event":{"type":"TimerStarted","data":{"project_id":"p1","at":2000}}}"#,
+            "\n",
+            r#"{"v":1,"id":"e3","ts":5600,"event":{"type":"TimerStopped","data":{"at":5600}}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let out = printed(&kt(&dir, &["list"]).success());
+
+    assert!(out.contains("No activities"), "{out}");
+    assert_eq!(out.matches("warning").count(), 1, "{out}");
+    assert!(out.contains("skipped 3 event(s)"), "{out}");
+}
+
+#[test]
+fn time_on_an_unknown_activity_is_reported_under_a_placeholder_path() {
+    let dir = tempdir().unwrap();
+    let start = chrono::Utc::now().timestamp() - 3600;
+    std::fs::write(
+        dir.path().join("events.jsonl"),
+        format!(
+            r#"{{"v":2,"id":"e1","ts":1000,"event":{{"type":"IntervalCreated","data":{{"activity_id":"ghost","start":{start},"end":{}}}}}}}"#,
+            start + 60
+        ) + "\n",
+    )
+    .unwrap();
+
+    let raw = stdout(&dir, &["log", "--days", "2", "--raw"]);
+
+    assert!(raw.starts_with("<unknown>/<unknown>/<unknown> "), "{raw}");
+}
+
+#[test]
+fn list_leaves_no_trace() {
+    let dir = tempdir().unwrap();
+    let nested = dir.path().join("store");
+
+    Command::cargo_bin("kt")
+        .unwrap()
+        .args(["--data-dir", nested.to_str().unwrap(), "list"])
+        .assert()
+        .success();
+
+    assert!(!nested.exists(), "reading must not create the store");
+}

@@ -3,36 +3,46 @@
 //! Defines how to access the store of data tracked by Kimai Timer.
 //!
 //! The store is a single append-only event log. [`Store`] folds that log once when it is opened,
-//! producing an in-memory projection of everything the application knows: the set of projects, the
-//! session currently being worked, and every completed interval. Reads borrow from the projection;
-//! writes append to the log and then apply the very same events to the projection, so the state
-//! held in memory is always exactly what re-opening the store would produce.
+//! producing an in-memory projection of everything the application knows: the Local Customers,
+//! Local Projects and Local Activities, the open Local Session, and every Local Interval. Reads
+//! borrow from the projection; writes validate, append to the log and then apply the very same
+//! events to the projection, so the state held in memory is always exactly what re-opening the
+//! store would produce.
 //!
-//! Deriving rather than storing is what removes a whole class of bug. There is no second file to
-//! fall out of step with the log, so punching out cannot half-succeed, and losing project metadata
-//! can no longer make historical time unreadable - an interval whose project is unknown is still
-//! reported, just without a name.
+//! Rules split between the two paths. Writes enforce every rule: valid names, unique names among
+//! siblings, no Overlap. Replay applies only structural ones, so a damaged or merged log still
+//! loads: it skips, with a warning, an element created under an unknown parent, a second
+//! `SessionOpened` while one is open, and a close of a Local Session that is not open. It never
+//! drops time: a period on an unknown Local Activity is kept and reported under a placeholder
+//! path. Names that collide after replay are kept, and lookups report them as ambiguous.
 
 mod event;
 mod fs;
+mod hierarchy;
 mod interval;
+mod name;
 mod overlap;
-mod project;
 
+use core::fmt::{self, Display};
 use std::path::PathBuf;
 
 use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Duration, Utc};
+use simsearch::SimSearch;
+use tracing::warn;
 
 use crate::time_ext::DateTimeExt;
 
+#[cfg(test)]
 pub(crate) use event::EventId;
+pub(crate) use event::{ActivityId, CustomerId, IntervalId, ProjectId, SessionId};
 use event::{Envelope, Event};
-
 pub(crate) use fs::StoreRoot;
+pub(crate) use hierarchy::Kind;
+use hierarchy::{Activity, Customer, Hierarchy, Project};
 pub(crate) use interval::{Interval, RoundingMode, TimeDuration};
+use name::{Name, SEPARATOR};
 pub(crate) use overlap::OverlapError;
-pub(crate) use project::{Project, ProjectId, ProjectName, ProjectSet};
 
 /// The name of the log file inside the store directory.
 const FILE_NAME: &str = "events.jsonl";
@@ -54,15 +64,18 @@ impl Store {
     /// Opens the store rooted at `root`, folding the log into memory.
     ///
     /// Opening never creates anything on disk, so commands that only read leave no trace on a
-    /// machine where no time has been recorded yet.
+    /// machine where no time has been recorded yet. Events replay cannot apply are skipped with a
+    /// warning naming their line.
     ///
     pub(crate) fn open(root: &StoreRoot) -> Result<Self> {
         let path = fs::store_path(FILE_NAME, root)?;
         let contents = event::read_all(&path)?;
 
         let mut state = State::default();
-        for envelope in contents.envelopes {
-            state.apply(envelope)?;
+        for logged in contents.envelopes {
+            if let Err(reason) = state.apply(logged.envelope) {
+                warn!("skipping event at line {}: {reason}", logged.line);
+            }
         }
 
         Ok(Self {
@@ -72,22 +85,87 @@ impl Store {
         })
     }
 
-    /// Returns every known project.
+    /// Creates a Local Customer named `name`.
     ///
-    pub(crate) fn projects(&self) -> &ProjectSet {
-        &self.state.projects
+    /// Fails if `name` is invalid or a Local Customer already has it, ignoring case.
+    ///
+    pub(crate) fn create_customer(&mut self, name: &str) -> Result<Vec<Created>> {
+        self.create(name, Kind::Customer)
     }
 
-    /// Resolves a project reference held by an interval or session.
+    /// Creates the Local Project at the full path `customer/project`, and its Local Customer if
+    /// that is missing, in one append.
     ///
-    /// Returns `None` when the log references a project this store has never seen, which is
-    /// possible after a hand edit or a future merge. Callers should degrade rather than fail.
-    ///
-    pub(crate) fn project(&self, id: &ProjectId) -> Option<&Project> {
-        self.state.projects.get_by_id(id)
+    pub(crate) fn create_project(&mut self, path: &str) -> Result<Vec<Created>> {
+        self.create(path, Kind::Project)
     }
 
-    /// Returns every completed interval, in the order it was recorded.
+    /// Creates the Local Activity at the full Activity Path `customer/project/activity`, and any
+    /// missing Local Customer and Local Project, in one append.
+    ///
+    pub(crate) fn create_activity(&mut self, path: &str) -> Result<Vec<Created>> {
+        self.create(path, Kind::Activity)
+    }
+
+    /// Resolves a full Activity Path to the one Local Activity it names, ignoring case.
+    ///
+    /// Fails with a [`ResolveError`]: not found (with similar paths as suggestions), or ambiguous
+    /// when names collided in a merged log.
+    ///
+    pub(crate) fn resolve_activity(&self, path: &str) -> Result<ActivityId> {
+        let h = &self.state.hierarchy;
+        let segments: Vec<&str> = path.split(SEPARATOR).collect();
+
+        let matches: Vec<&Activity> = match segments.as_slice() {
+            [customer, project, activity] => h
+                .customers_named(customer)
+                .flat_map(|c| h.projects_named(&c.id, project))
+                .flat_map(|p| h.activities_named(&p.id, activity))
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        match matches.as_slice() {
+            [one] => Ok(one.id.clone()),
+
+            [] => Err(ResolveError::NotFound {
+                path: path.to_string(),
+                suggestions: self.suggestions(path),
+            }
+            .into()),
+
+            many => {
+                let mut paths: Vec<String> = many.iter().map(|a| h.activity_path(&a.id)).collect();
+                sort_ignoring_case(&mut paths);
+                Err(ResolveError::Ambiguous {
+                    path: path.to_string(),
+                    matches: paths,
+                }
+                .into())
+            }
+        }
+    }
+
+    /// Returns the Activity Path of a Local Activity, or a placeholder path when the Event Log
+    /// does not know it.
+    ///
+    pub(crate) fn activity_path(&self, id: &ActivityId) -> String {
+        self.state.hierarchy.activity_path(id)
+    }
+
+    /// Returns every Local Activity with its Activity Path, sorted by path ignoring case.
+    ///
+    pub(crate) fn activities(&self) -> Vec<(ActivityId, String)> {
+        let h = &self.state.hierarchy;
+        let mut all: Vec<(ActivityId, String)> = h
+            .activities()
+            .map(|a| (a.id.clone(), h.activity_path(&a.id)))
+            .collect();
+        all.sort_by_cached_key(|(_, path)| path.to_ascii_lowercase());
+        all
+    }
+
+    /// Returns every Local Interval, in the order it was recorded.
     ///
     /// Work in progress is deliberately excluded; use [`Store::session`] for that.
     ///
@@ -95,55 +173,39 @@ impl Store {
         &self.state.intervals
     }
 
-    /// Returns the session currently open, if any.
+    /// Returns the open Local Session, if any.
     ///
     pub(crate) fn session(&self) -> Option<&Session> {
         self.state.session.as_ref()
     }
 
-    /// Returns the project the most recent session closed on.
+    /// Returns the Last Local Activity: that of the most recently closed Local Session.
     ///
-    /// This is what `kt in` with no argument resumes. It follows sessions only, so recording an
-    /// interval with `kt add` never changes it.
+    /// This is what `kt in` with no argument resumes. It follows Local Sessions only, so recording
+    /// a Local Interval with `kt add` never changes it.
     ///
-    pub(crate) fn last_project(&self) -> Option<&Project> {
-        self.state.last.as_ref().and_then(|id| self.project(id))
+    pub(crate) fn last_activity(&self) -> Option<&ActivityId> {
+        self.state.closed.iter().rev().find_map(|id| {
+            self.state
+                .intervals
+                .iter()
+                .rev()
+                .find(|i| i.id == *id)
+                .map(|i| &i.activity_id)
+        })
     }
 
-    /// Creates a new project.
+    /// Opens a Local Session on a Local Activity, closing any Local Session already open.
     ///
-    /// Returns an error if a project with the same name already exists.
+    /// Both events are written in a single append, so a Switch cannot be observed or interrupted
+    /// half-done. Returns what closing the previous Local Session produced, if there was one.
     ///
-    pub(crate) fn add_project(&mut self, name: ProjectName) -> Result<&Project> {
-        if self.state.projects.contains_name(name.as_str()) {
-            bail!("project '{name}' already exists");
-        }
-
-        let project_id = ProjectId::new();
-
-        self.commit(vec![Event::ProjectCreated {
-            project_id: project_id.clone(),
-            name,
-        }])?;
-
-        self.project(&project_id)
-            .ok_or_else(|| anyhow!("newly created project is missing from the store"))
-    }
-
-    /// Opens a session on a project, closing any session already open.
+    /// Fails with an [`OverlapError`], writing nothing, when a Local Interval contains now. A Local
+    /// Interval wholly in the past that the open Local Session ran into does not block the punch;
+    /// it is reported in the returned [`ClosedSession`] instead.
     ///
-    /// Both events are written in a single append, so a switch between projects cannot be observed
-    /// or interrupted half-done. Returns what closing the previous session produced, if there was
-    /// one.
-    ///
-    /// Fails with an [`OverlapError`], writing nothing, when an Interval contains now. An Interval
-    /// wholly in the past that the open session ran into does not block the punch; it is reported
-    /// in the returned [`ClosedSession`] instead.
-    ///
-    pub(crate) fn open_session(&mut self, id: ProjectId) -> Result<Option<ClosedSession>> {
-        if self.project(&id).is_none() {
-            bail!("no project with ID {id}");
-        }
+    pub(crate) fn open_session(&mut self, id: ActivityId) -> Result<Option<ClosedSession>> {
+        self.require_activity(&id)?;
 
         let at = Utc::now().truncate_to_second();
 
@@ -159,17 +221,23 @@ impl Store {
         }
 
         let overlaps = self.session_overlaps(at);
-        let closing = self.state.session.is_some();
+        let closing = self.state.session.as_ref().map(|s| s.id.clone());
 
         let mut events = Vec::new();
-        if closing {
-            events.push(Event::SessionClosed { at });
+        if let Some(session_id) = &closing {
+            events.push(Event::SessionClosed {
+                session_id: session_id.clone(),
+                at,
+            });
         }
-        events.push(Event::SessionOpened { project_id: id, at });
+        events.push(Event::SessionOpened {
+            activity_id: id,
+            at,
+        });
 
         self.commit(events)?;
 
-        if !closing {
+        if closing.is_none() {
             return Ok(None);
         }
 
@@ -179,37 +247,35 @@ impl Store {
         Ok(Some(ClosedSession { interval, overlaps }))
     }
 
-    /// Closes the open session, recording the interval it produced exactly as punched.
+    /// Closes the open Local Session, recording the Local Interval it produced exactly as punched.
     ///
-    /// Never refuses on an Overlap, so time actually worked is never lost; any Intervals the
+    /// Never refuses on an Overlap, so time actually worked is never lost; any Local Intervals the
     /// session ran into are reported in the returned [`ClosedSession`].
     ///
     pub(crate) fn close_session(&mut self) -> Result<ClosedSession> {
-        if self.state.session.is_none() {
+        let Some(session_id) = self.state.session.as_ref().map(|s| s.id.clone()) else {
             bail!("no current session");
-        }
+        };
 
         let at = Utc::now().truncate_to_second();
         let overlaps = self.session_overlaps(at);
 
-        self.commit(vec![Event::SessionClosed { at }])?;
+        self.commit(vec![Event::SessionClosed { session_id, at }])?;
 
         let interval = self.last_closed()?;
 
         Ok(ClosedSession { interval, overlaps })
     }
 
-    /// Records a completed interval directly, without opening a session.
+    /// Records a Local Interval directly, without opening a Local Session.
     ///
     pub(crate) fn add_interval(
         &mut self,
-        id: ProjectId,
+        id: ActivityId,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<&Interval> {
-        if self.project(&id).is_none() {
-            bail!("no project with ID {id}");
-        }
+        self.require_activity(&id)?;
 
         if end <= start {
             bail!("interval end must be after its start");
@@ -230,7 +296,7 @@ impl Store {
         }
 
         self.commit(vec![Event::IntervalCreated {
-            project_id: id,
+            activity_id: id,
             start,
             end,
         }])?;
@@ -239,6 +305,139 @@ impl Store {
             .intervals
             .last()
             .ok_or_else(|| anyhow!("newly added interval is missing from the store"))
+    }
+
+    /// Creates the element of `kind` at the full path `path`, with any missing ancestors.
+    ///
+    /// Walks the path one level at a time. An existing ancestor is reused; a missing one is
+    /// created, its Event minted first so that its children can name its ID in the same append.
+    ///
+    fn create(&mut self, path: &str, kind: Kind) -> Result<Vec<Created>> {
+        let segments: Vec<&str> = path.split(SEPARATOR).collect();
+        let depth = match kind {
+            Kind::Customer => 1,
+            Kind::Project => 2,
+            Kind::Activity => 3,
+        };
+
+        if segments.len() != depth {
+            if kind == Kind::Customer {
+                // A customer name with a slash is a name error, which says how to fix it.
+                Name::new(path)?;
+            }
+            bail!(
+                "'{path}' is not a full {kind} path: {}",
+                full_path_shape(kind)
+            );
+        }
+
+        let names: Vec<Name> = segments
+            .iter()
+            .map(|s| Name::new(*s))
+            .collect::<Result<_>>()?;
+
+        let h = &self.state.hierarchy;
+        let mut envelopes = Vec::new();
+        let mut created = Vec::new();
+
+        let customer = only(h.customers_named(names[0].as_str()), &names[0])?;
+        let (customer_id, mut shown) = if let Some(c) = customer {
+            (c.id.clone(), c.name.to_string())
+        } else {
+            let env = Envelope::new(Event::CustomerCreated {
+                name: names[0].clone(),
+            });
+            let id = CustomerId::from(env.id.clone());
+            envelopes.push(env);
+            created.push(Created::new(Kind::Customer, names[0].to_string()));
+            (id, names[0].to_string())
+        };
+
+        if kind == Kind::Customer {
+            return self.commit_created(envelopes, created, kind, &shown);
+        }
+
+        let project = only(h.projects_named(&customer_id, names[1].as_str()), &names[1])?;
+        let project_id = if let Some(p) = project {
+            shown = format!("{shown}{SEPARATOR}{}", p.name);
+            p.id.clone()
+        } else {
+            let env = Envelope::new(Event::ProjectCreated {
+                customer_id,
+                name: names[1].clone(),
+            });
+            let id = ProjectId::from(env.id.clone());
+            envelopes.push(env);
+            shown = format!("{shown}{SEPARATOR}{}", names[1]);
+            created.push(Created::new(Kind::Project, shown.clone()));
+            id
+        };
+
+        if kind == Kind::Project {
+            return self.commit_created(envelopes, created, kind, &shown);
+        }
+
+        if let Some(a) = only(
+            h.activities_named(&project_id, names[2].as_str()),
+            &names[2],
+        )? {
+            bail!("activity '{shown}{SEPARATOR}{}' already exists", a.name);
+        }
+
+        envelopes.push(Envelope::new(Event::ActivityCreated {
+            project_id,
+            name: names[2].clone(),
+        }));
+        created.push(Created::new(
+            Kind::Activity,
+            format!("{shown}{SEPARATOR}{}", names[2]),
+        ));
+
+        self.commit_created(envelopes, created, kind, &shown)
+    }
+
+    /// Commits the Events of a create, failing if the target itself already existed.
+    ///
+    fn commit_created(
+        &mut self,
+        envelopes: Vec<Envelope>,
+        created: Vec<Created>,
+        kind: Kind,
+        shown: &str,
+    ) -> Result<Vec<Created>> {
+        if created.last().is_none_or(|c| c.kind != kind) {
+            bail!("{kind} '{shown}' already exists");
+        }
+
+        self.commit_envelopes(envelopes)?;
+
+        Ok(created)
+    }
+
+    /// Fails unless the Event Log knows the Local Activity.
+    ///
+    fn require_activity(&self, id: &ActivityId) -> Result<()> {
+        if self.state.hierarchy.activity(id).is_none() {
+            bail!("no activity with ID {id}");
+        }
+        Ok(())
+    }
+
+    /// Returns up to a few full Activity Paths similar to `path`, for a "did you mean" hint.
+    ///
+    fn suggestions(&self, path: &str) -> Vec<String> {
+        let known: Vec<String> = self.activities().into_iter().map(|(_, p)| p).collect();
+
+        let mut engine = SimSearch::new();
+        for (i, candidate) in known.iter().enumerate() {
+            engine.insert(i, candidate);
+        }
+
+        engine
+            .search(path)
+            .into_iter()
+            .map(|i| known[i].clone())
+            .collect()
     }
 
     /// Returns every recorded Interval that Overlaps `[start, end)`, sorted by start.
@@ -275,89 +474,215 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// Appends events to the log and folds them into the projection.
+    /// Wraps events in fresh envelopes and commits them.
+    ///
+    fn commit(&mut self, events: Vec<Event>) -> Result<()> {
+        self.commit_envelopes(events.into_iter().map(Envelope::new).collect())
+    }
+
+    /// Appends envelopes to the log as one write and folds them into the projection.
     ///
     /// Routing every write through the same [`State::apply`] the fold uses is what guarantees the
     /// in-memory state cannot drift from what a fresh read of the log would produce.
     ///
-    fn commit(&mut self, events: Vec<Event>) -> Result<()> {
-        let envelopes: Vec<Envelope> = events.into_iter().map(Envelope::new).collect();
-
+    fn commit_envelopes(&mut self, envelopes: Vec<Envelope>) -> Result<()> {
         event::append_all(&self.path, &envelopes, self.torn_tail_at)?;
         self.torn_tail_at = None;
 
         for envelope in envelopes {
-            self.state.apply(envelope)?;
+            self.state
+                .apply(envelope)
+                .map_err(|reason| anyhow!("wrote an event the store cannot apply: {reason}"))?;
         }
 
         Ok(())
     }
 }
 
+/// Returns the one element an iterator yields, `None` if it yields none, or an error naming
+/// `name` if names collided and it yields more than one.
+///
+fn only<T>(mut it: impl Iterator<Item = T>, name: &Name) -> Result<Option<T>> {
+    let first = it.next();
+    if it.next().is_some() {
+        bail!("'{name}' is ambiguous: more than one element has that name");
+    }
+    Ok(first)
+}
+
+/// Describes the shape of a full path to an element of `kind`.
+///
+fn full_path_shape(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Customer => "expected a single name",
+        Kind::Project => "expected customer/project",
+        Kind::Activity => "expected customer/project/activity",
+    }
+}
+
+/// Sorts paths ignoring ASCII case.
+///
+fn sort_ignoring_case(paths: &mut [String]) {
+    paths.sort_by_cached_key(|p| p.to_ascii_lowercase());
+}
+
+/// One element a create made.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Created {
+    /// What kind of element it is.
+    pub(crate) kind: Kind,
+
+    /// Its full path, as shown to the user.
+    pub(crate) path: String,
+}
+
+impl Created {
+    fn new(kind: Kind, path: String) -> Self {
+        Self { kind, path }
+    }
+}
+
+/// A path did not name exactly one element.
+///
+#[derive(Clone, Debug)]
+pub(crate) enum ResolveError {
+    /// Nothing matched the path.
+    NotFound {
+        /// The path as given.
+        path: String,
+
+        /// Full paths similar to it, for a "did you mean" hint.
+        suggestions: Vec<String>,
+    },
+
+    /// More than one element matched the path.
+    Ambiguous {
+        /// The path as given.
+        path: String,
+
+        /// The full path of every match, sorted ignoring case.
+        matches: Vec<String>,
+    },
+}
+
+impl Display for ResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound { path, suggestions } => {
+                write!(f, "no activity matches '{path}'")?;
+                if !suggestions.is_empty() {
+                    write!(f, ": did you mean {}?", suggestions.join(", "))?;
+                }
+                Ok(())
+            }
+
+            Self::Ambiguous { path, matches } => {
+                write!(f, "'{path}' matches more than one activity:")?;
+                for m in matches {
+                    write!(f, "\n  - {m}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
 /// Everything the application knows, derived from the log.
 ///
 #[derive(Debug, Default)]
 struct State {
-    /// Every project that has been created.
-    projects: ProjectSet,
+    /// Every Local Customer, Local Project and Local Activity.
+    hierarchy: Hierarchy,
 
-    /// Completed intervals, in the order they were recorded.
+    /// Local Intervals, in the order they were recorded.
     intervals: Vec<Interval>,
 
-    /// The session currently open, if any.
+    /// The open Local Session, if any.
     session: Option<Session>,
 
-    /// The project the most recent session closed on.
-    last: Option<ProjectId>,
+    /// The Local Intervals made by closing a Local Session, in the order they were closed.
+    closed: Vec<IntervalId>,
 }
 
 impl State {
-    /// Folds a single event into the projection.
+    /// Folds a single event into the projection, or says why it cannot.
     ///
-    /// A reference to an unknown project is deliberately not an error here: the interval or session
-    /// is kept so the time is never lost, and resolving the name is left to fail gracefully at
-    /// display time.
+    /// Only structural rules apply here (see the module docs). A reference to an unknown Local
+    /// Activity is deliberately not one of them: the time is kept and reported under a
+    /// placeholder path.
     ///
-    fn apply(&mut self, envelope: Envelope) -> Result<()> {
+    fn apply(&mut self, envelope: Envelope) -> Result<(), String> {
+        let id = envelope.id;
+
         match envelope.event {
-            Event::ProjectCreated { project_id, name } => {
-                self.projects.insert(Project {
-                    id: project_id,
+            Event::CustomerCreated { name } => {
+                self.hierarchy.insert_customer(Customer {
+                    id: id.into(),
                     name,
-                })?;
+                });
             }
 
-            Event::SessionOpened { project_id, at } => {
-                self.session = Some(Session {
-                    id: envelope.id,
+            Event::ProjectCreated { customer_id, name } => {
+                let project = Project {
+                    id: id.into(),
+                    customer_id,
+                    name,
+                };
+                if !self.hierarchy.insert_project(project) {
+                    return Err("project created under an unknown customer".into());
+                }
+            }
+
+            Event::ActivityCreated { project_id, name } => {
+                let activity = Activity {
+                    id: id.into(),
                     project_id,
+                    name,
+                };
+                if !self.hierarchy.insert_activity(activity) {
+                    return Err("activity created under an unknown project".into());
+                }
+            }
+
+            Event::SessionOpened { activity_id, at } => {
+                if self.session.is_some() {
+                    return Err("a session is already open".into());
+                }
+                self.session = Some(Session {
+                    id: id.into(),
+                    activity_id,
                     start: at,
                 });
             }
 
-            // An interval derived from a session inherits the ID of the event that opened it, so
-            // it stays addressable by a future edit or delete.
-            Event::SessionClosed { at } => {
-                if let Some(session) = self.session.take() {
-                    self.last = Some(session.project_id.clone());
+            // A Local Interval made by Punching Out keeps the ID of the Event that opened it, so it
+            // stays addressable by a later Amend or Delete.
+            Event::SessionClosed { session_id, at } => {
+                let Some(session) = self.session.take_if(|s| s.id == session_id) else {
+                    return Err("it closes a session that is not open".into());
+                };
 
-                    self.intervals.push(Interval {
-                        id: session.id,
-                        project_id: session.project_id,
-                        start: session.start,
-                        end: at,
-                    });
-                }
+                let interval_id = IntervalId::from(session.id);
+                self.closed.push(interval_id.clone());
+                self.intervals.push(Interval {
+                    id: interval_id,
+                    activity_id: session.activity_id,
+                    start: session.start,
+                    end: at,
+                });
             }
 
             Event::IntervalCreated {
-                project_id,
+                activity_id,
                 start,
                 end,
             } => {
                 self.intervals.push(Interval {
-                    id: envelope.id,
-                    project_id,
+                    id: id.into(),
+                    activity_id,
                     start,
                     end,
                 });
@@ -379,15 +704,15 @@ pub(crate) struct ClosedSession {
     pub(crate) overlaps: Vec<Interval>,
 }
 
-/// The single period of work currently open on a project.
+/// The Local Session: the single period of work currently open on a Local Activity.
 ///
 #[derive(Clone, Debug)]
 pub(crate) struct Session {
-    /// The ID of the event that started the session; becomes the ID of the resulting interval.
-    id: EventId,
+    /// The ID of the event that opened the session; becomes the ID of the resulting interval.
+    id: SessionId,
 
-    /// The project being worked on.
-    pub(crate) project_id: ProjectId,
+    /// The Local Activity being worked on.
+    pub(crate) activity_id: ActivityId,
 
     /// When work began.
     pub(crate) start: DateTime<Utc>,
@@ -397,10 +722,10 @@ pub(crate) struct Session {
 impl Session {
     /// Opens a session in memory only, for tests of code that consumes one.
     ///
-    pub(crate) fn new(project_id: ProjectId, start: DateTime<Utc>) -> Self {
+    pub(crate) fn new(activity_id: ActivityId, start: DateTime<Utc>) -> Self {
         Self {
-            id: EventId::new(),
-            project_id,
+            id: EventId::new().into(),
+            activity_id,
             start,
         }
     }
@@ -425,7 +750,7 @@ mod tests {
     }
 
     /// Writes raw log lines so tests can exercise logs this binary did not produce.
-    fn seed(dir: &Path, lines: &[&str]) {
+    fn seed(dir: &Path, lines: &[String]) {
         let mut contents = String::new();
         for line in lines {
             contents.push_str(line);
@@ -434,10 +759,14 @@ mod tests {
         std::fs::write(dir.join(FILE_NAME), contents).unwrap();
     }
 
+    /// Returns the raw contents of the log.
+    fn log_contents(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join(FILE_NAME)).unwrap()
+    }
+
     /// Returns the `type` of every event recorded in the log, in order.
     fn event_types(dir: &Path) -> Vec<String> {
-        let contents = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
-        contents
+        log_contents(dir)
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| {
@@ -447,160 +776,83 @@ mod tests {
             .collect()
     }
 
-    fn name(n: &str) -> ProjectName {
-        ProjectName::new(n).unwrap()
-    }
-
-    #[test]
-    fn open_creates_nothing_on_disk() {
-        let dir = tempdir().unwrap();
-        let nested = dir.path().join("a").join("b");
-
-        let store = Store::open(&StoreRoot::specified(&nested)).unwrap();
-
-        assert!(!nested.exists(), "read-only open must not touch the disk");
-        assert!(store.projects().is_empty());
-        assert_eq!(store.intervals(), []);
-        assert!(store.session().is_none());
-    }
-
-    #[test]
-    fn add_project_roundtrips_by_id_and_name() {
-        let dir = tempdir().unwrap();
-        let mut store = store_in(&dir);
-
-        let id = store.add_project(name("my-project")).unwrap().id.clone();
-
-        assert_eq!(store.project(&id).unwrap().name, name("my-project"));
-        assert_eq!(store.projects().get_by_name("my-project").unwrap().id, id);
-        assert!(store.projects().contains_name("my-project"));
-    }
-
-    #[test]
-    fn duplicate_project_name_is_rejected() {
-        let dir = tempdir().unwrap();
-        let mut store = store_in(&dir);
-
-        store.add_project(name("alpha")).unwrap();
-
-        assert!(store.add_project(name("alpha")).is_err());
-        assert_eq!(store.projects().list().count(), 1);
-    }
-
-    #[test]
-    fn open_and_close_session_roundtrip() {
-        let dir = tempdir().unwrap();
-        let mut store = store_in(&dir);
-        let id = store.add_project(name("alpha")).unwrap().id.clone();
-
-        assert!(store.open_session(id.clone()).unwrap().is_none());
-        assert_eq!(store.session().unwrap().project_id, id);
-
-        let interval = store.close_session().unwrap().interval;
-
-        assert_eq!(interval.project_id, id);
-        assert!(store.session().is_none());
-        assert_eq!(store.intervals().len(), 1);
-        assert_eq!(store.last_project().unwrap().id, id);
-    }
-
-    #[test]
-    fn stop_without_a_session_is_an_error() {
-        let dir = tempdir().unwrap();
-        let mut store = store_in(&dir);
-
-        assert!(store.close_session().is_err());
-    }
-
-    #[test]
-    fn switch_records_stop_and_start_together() {
-        let dir = tempdir().unwrap();
-        let mut store = store_in(&dir);
-        let alpha = store.add_project(name("alpha")).unwrap().id.clone();
-        let beta = store.add_project(name("beta")).unwrap().id.clone();
-
-        store.open_session(alpha.clone()).unwrap();
-        let closed = store.open_session(beta.clone()).unwrap();
-
-        assert_eq!(closed.unwrap().interval.project_id, alpha);
-        assert_eq!(store.session().unwrap().project_id, beta);
-
-        // The stop and the start are adjacent in the log because they were written as one batch.
-        assert_eq!(
-            event_types(dir.path()),
-            [
-                "ProjectCreated",
-                "ProjectCreated",
-                "SessionOpened",
-                "SessionClosed",
-                "SessionOpened",
-            ]
-        );
-    }
-
-    #[test]
-    fn add_interval_does_not_change_last_project() {
-        let dir = tempdir().unwrap();
-        let mut store = store_in(&dir);
-        let alpha = store.add_project(name("alpha")).unwrap().id.clone();
-        let beta = store.add_project(name("beta")).unwrap().id.clone();
-
-        store.open_session(alpha.clone()).unwrap();
-        store.close_session().unwrap();
-
-        let start = DateTime::from_timestamp(1_000_000, 0).unwrap();
-        let end = DateTime::from_timestamp(1_003_600, 0).unwrap();
-        store.add_interval(beta, start, end).unwrap();
-
-        assert_eq!(store.intervals().len(), 2);
-        assert_eq!(store.last_project().unwrap().id, alpha);
-    }
-
-    #[test]
-    fn add_interval_rejects_a_non_positive_span() {
-        let dir = tempdir().unwrap();
-        let mut store = store_in(&dir);
-        let id = store.add_project(name("alpha")).unwrap().id.clone();
-
-        let start = DateTime::from_timestamp(1_000_000, 0).unwrap();
-
-        assert!(store.add_interval(id.clone(), start, start).is_err());
-        assert_eq!(store.intervals(), []);
-    }
-
-    /// Returns a raw `ProjectCreated` log line.
-    fn project_line(event_id: &str, project_id: &str, name: &str) -> String {
+    /// Returns a raw v2 log line.
+    fn line(event_id: &str, kind: &str, data: &str) -> String {
         format!(
-            r#"{{"v":1,"id":"{event_id}","ts":1000,"event":{{"type":"ProjectCreated","data":{{"project_id":"{project_id}","name":"{name}"}}}}}}"#
+            r#"{{"v":2,"id":"{event_id}","ts":1000,"event":{{"type":"{kind}","data":{data}}}}}"#
         )
     }
 
-    /// Returns a raw `IntervalCreated` log line.
+    fn customer_line(event_id: &str, name: &str) -> String {
+        line(
+            event_id,
+            "CustomerCreated",
+            &format!(r#"{{"name":"{name}"}}"#),
+        )
+    }
+
+    fn project_line(event_id: &str, customer_id: &str, name: &str) -> String {
+        line(
+            event_id,
+            "ProjectCreated",
+            &format!(r#"{{"customer_id":"{customer_id}","name":"{name}"}}"#),
+        )
+    }
+
+    fn activity_line(event_id: &str, project_id: &str, name: &str) -> String {
+        line(
+            event_id,
+            "ActivityCreated",
+            &format!(r#"{{"project_id":"{project_id}","name":"{name}"}}"#),
+        )
+    }
+
+    /// Lines for `acme/website/dev`, with Event IDs `c1`, `p1` and the given activity ID.
+    fn acme_website(activity_ids: &[(&str, &str)]) -> Vec<String> {
+        let mut lines = vec![
+            customer_line("c1", "acme"),
+            project_line("p1", "c1", "website"),
+        ];
+        for (id, name) in activity_ids {
+            lines.push(activity_line(id, "p1", name));
+        }
+        lines
+    }
+
     fn interval_line(
         event_id: &str,
-        project_id: &str,
+        activity_id: &str,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> String {
-        format!(
-            r#"{{"v":1,"id":"{event_id}","ts":1000,"event":{{"type":"IntervalCreated","data":{{"project_id":"{project_id}","start":{},"end":{}}}}}}}"#,
-            start.timestamp(),
-            end.timestamp()
+        line(
+            event_id,
+            "IntervalCreated",
+            &format!(
+                r#"{{"activity_id":"{activity_id}","start":{},"end":{}}}"#,
+                start.timestamp(),
+                end.timestamp()
+            ),
         )
     }
 
-    /// Returns a raw `SessionOpened` log line.
-    fn session_line(event_id: &str, project_id: &str, at: DateTime<Utc>) -> String {
-        format!(
-            r#"{{"v":1,"id":"{event_id}","ts":1000,"event":{{"type":"SessionOpened","data":{{"project_id":"{project_id}","at":{}}}}}}}"#,
-            at.timestamp()
+    fn opened_line(event_id: &str, activity_id: &str, at: DateTime<Utc>) -> String {
+        line(
+            event_id,
+            "SessionOpened",
+            &format!(
+                r#"{{"activity_id":"{activity_id}","at":{}}}"#,
+                at.timestamp()
+            ),
         )
     }
 
-    /// Seeds owned log lines.
-    fn seed_owned(dir: &Path, lines: &[String]) {
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        seed(dir, &refs);
+    fn closed_line(event_id: &str, session_id: &str, at: DateTime<Utc>) -> String {
+        line(
+            event_id,
+            "SessionClosed",
+            &format!(r#"{{"session_id":"{session_id}","at":{}}}"#, at.timestamp()),
+        )
     }
 
     /// Returns the IDs of the intervals carried by an overlap rejection.
@@ -614,80 +866,391 @@ mod tests {
         overlap.intervals.iter().map(|i| i.id.to_string()).collect()
     }
 
-    fn id_of(store: &Store, name: &str) -> ProjectId {
-        store.projects().get_by_name(name).unwrap().id.clone()
+    fn id_of(store: &Store, path: &str) -> ActivityId {
+        store.resolve_activity(path).unwrap()
     }
 
     fn ids(intervals: &[Interval]) -> Vec<String> {
         intervals.iter().map(|i| i.id.to_string()).collect()
     }
 
+    fn paths(store: &Store) -> Vec<String> {
+        store.activities().into_iter().map(|(_, p)| p).collect()
+    }
+
+    fn created(kind: Kind, path: &str) -> Created {
+        Created::new(kind, path.to_string())
+    }
+
+    /// Returns the clock now and a helper giving an instant `secs` from it.
+    fn clock() -> (DateTime<Utc>, impl Fn(i64) -> DateTime<Utc>) {
+        let now = Utc::now().truncate_to_second();
+        (now, move |secs| now + Duration::seconds(secs))
+    }
+
+    // --- Creating -------------------------------------------------------------------------------
+
+    #[test]
+    fn open_creates_nothing_on_disk() {
+        let dir = tempdir().unwrap();
+        let nested = dir.path().join("a").join("b");
+
+        let store = Store::open(&StoreRoot::specified(&nested)).unwrap();
+
+        assert!(!nested.exists(), "read-only open must not touch the disk");
+        assert_eq!(store.activities(), []);
+        assert_eq!(store.intervals(), []);
+        assert!(store.session().is_none());
+    }
+
+    #[test]
+    fn creating_an_activity_creates_missing_ancestors_in_one_append() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+
+        let made = store.create_activity("acme/website/dev").unwrap();
+
+        assert_eq!(
+            made,
+            [
+                created(Kind::Customer, "acme"),
+                created(Kind::Project, "acme/website"),
+                created(Kind::Activity, "acme/website/dev"),
+            ]
+        );
+        assert_eq!(
+            event_types(dir.path()),
+            ["CustomerCreated", "ProjectCreated", "ActivityCreated"]
+        );
+        assert_eq!(paths(&store), ["acme/website/dev"]);
+    }
+
+    #[test]
+    fn creating_beside_an_existing_activity_creates_only_the_activity() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+
+        let made = store.create_activity("ACME/Website/qa").unwrap();
+
+        // Existing ancestors are shown as they were first typed.
+        assert_eq!(made, [created(Kind::Activity, "acme/website/qa")]);
+        assert_eq!(paths(&store), ["acme/website/dev", "acme/website/qa"]);
+    }
+
+    #[test]
+    fn a_customer_or_project_can_be_created_on_its_own() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+
+        assert_eq!(
+            store.create_customer("acme").unwrap(),
+            [created(Kind::Customer, "acme")]
+        );
+        assert_eq!(
+            store.create_project("acme/website").unwrap(),
+            [created(Kind::Project, "acme/website")]
+        );
+        assert_eq!(
+            store.create_project("globex/app").unwrap(),
+            [
+                created(Kind::Customer, "globex"),
+                created(Kind::Project, "globex/app")
+            ]
+        );
+        assert_eq!(store.activities(), []);
+        assert_eq!(
+            event_types(dir.path()),
+            [
+                "CustomerCreated",
+                "ProjectCreated",
+                "CustomerCreated",
+                "ProjectCreated"
+            ]
+        );
+    }
+
+    #[test]
+    fn creating_an_existing_target_is_refused_ignoring_case_and_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        let before = log_contents(dir.path());
+
+        let err = store.create_activity("Acme/WEBSITE/Dev").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "activity 'acme/website/dev' already exists"
+        );
+        let err = store.create_project("acme/Website").unwrap_err();
+        assert_eq!(err.to_string(), "project 'acme/website' already exists");
+        let err = store.create_customer("ACME").unwrap_err();
+        assert_eq!(err.to_string(), "customer 'acme' already exists");
+
+        assert_eq!(before, log_contents(dir.path()));
+    }
+
+    #[test]
+    fn creating_needs_the_full_path() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+
+        for partial in ["website/dev", "dev", "a/b/c/d"] {
+            let err = store.create_activity(partial).unwrap_err().to_string();
+            assert!(
+                err.contains("expected customer/project/activity"),
+                "{partial}: {err}"
+            );
+        }
+        let err = store.create_project("website").unwrap_err().to_string();
+        assert!(err.contains("expected customer/project"), "{err}");
+        let err = store
+            .create_customer("acme/website")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot contain '/'"), "{err}");
+
+        assert!(!dir.path().join(FILE_NAME).exists());
+    }
+
+    #[test]
+    fn creating_with_an_invalid_name_is_refused_and_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+
+        for (path, why) in [
+            ("acme/my site/dev", "may only contain"),
+            ("acme/2site/dev", "must start with an ASCII letter"),
+            ("acme/website/d", "2 to 150 characters"),
+            ("acme//dev", "must start with an ASCII letter"),
+        ] {
+            let err = store.create_activity(path).unwrap_err().to_string();
+            assert!(err.contains(why), "{path}: {err}");
+        }
+
+        assert!(!dir.path().join(FILE_NAME).exists());
+    }
+
+    #[test]
+    fn names_are_unique_only_among_siblings() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+
+        store.create_activity("acme/website/dev").unwrap();
+        store.create_activity("acme/app/dev").unwrap();
+        store.create_activity("globex/website/dev").unwrap();
+
+        assert_eq!(
+            paths(&store),
+            ["acme/app/dev", "acme/website/dev", "globex/website/dev"]
+        );
+    }
+
+    #[test]
+    fn activities_are_listed_sorted_ignoring_case() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+
+        for path in ["beta/xx/zz", "Alpha/xx/yy", "alpha/xx/Bb", "Gamma/xx/aa"] {
+            store.create_activity(path).unwrap();
+        }
+
+        assert_eq!(
+            paths(&store),
+            ["Alpha/xx/Bb", "Alpha/xx/yy", "beta/xx/zz", "Gamma/xx/aa"]
+        );
+    }
+
+    // --- Resolving ------------------------------------------------------------------------------
+
+    #[test]
+    fn a_full_activity_path_resolves_ignoring_case() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        store.create_activity("acme/app/dev").unwrap();
+
+        let id = store.resolve_activity("ACME/Website/DEV").unwrap();
+
+        assert_eq!(store.activity_path(&id), "acme/website/dev");
+    }
+
+    #[test]
+    fn an_unknown_path_fails_with_similar_full_paths() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+
+        let err = store.resolve_activity("acme/websit/dev").unwrap_err();
+
+        let ResolveError::NotFound { suggestions, .. } = err.downcast_ref().unwrap() else {
+            panic!("expected not found: {err}");
+        };
+        assert_eq!(suggestions, &["acme/website/dev"]);
+    }
+
+    // --- Tracking time --------------------------------------------------------------------------
+
+    #[test]
+    fn open_and_close_session_roundtrip() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        let id = id_of(&store, "acme/website/dev");
+
+        assert!(store.open_session(id.clone()).unwrap().is_none());
+        assert_eq!(store.session().unwrap().activity_id, id);
+
+        let interval = store.close_session().unwrap().interval;
+
+        assert_eq!(interval.activity_id, id);
+        assert!(store.session().is_none());
+        assert_eq!(store.intervals().len(), 1);
+        assert_eq!(store.last_activity(), Some(&id));
+    }
+
+    #[test]
+    fn stop_without_a_session_is_an_error() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+
+        assert!(store.close_session().is_err());
+    }
+
+    #[test]
+    fn switch_records_close_and_open_together() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        store.create_activity("acme/website/qa").unwrap();
+        let dev = id_of(&store, "acme/website/dev");
+        let qa = id_of(&store, "acme/website/qa");
+
+        store.open_session(dev.clone()).unwrap();
+        let closed = store.open_session(qa.clone()).unwrap();
+
+        assert_eq!(closed.unwrap().interval.activity_id, dev);
+        assert_eq!(store.session().unwrap().activity_id, qa);
+
+        // The close and the open are adjacent in the log because they were written as one batch.
+        let types = event_types(dir.path());
+        assert_eq!(
+            types[types.len() - 3..],
+            ["SessionOpened", "SessionClosed", "SessionOpened"]
+        );
+    }
+
+    #[test]
+    fn session_closed_names_the_session_and_the_interval_keeps_its_id() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        let dev = id_of(&store, "acme/website/dev");
+
+        store.open_session(dev).unwrap();
+        let interval = store.close_session().unwrap().interval;
+
+        let lines: Vec<serde_json::Value> = log_contents(dir.path())
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let opened = &lines[lines.len() - 2];
+        let closed = &lines[lines.len() - 1];
+        assert_eq!(closed["v"], 2);
+        assert_eq!(closed["event"]["data"]["session_id"], opened["id"]);
+        assert_eq!(interval.id.to_string(), opened["id"].as_str().unwrap());
+    }
+
+    #[test]
+    fn add_interval_does_not_change_last_activity() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        store.create_activity("acme/website/qa").unwrap();
+        let dev = id_of(&store, "acme/website/dev");
+        let qa = id_of(&store, "acme/website/qa");
+
+        store.open_session(dev.clone()).unwrap();
+        store.close_session().unwrap();
+
+        let start = DateTime::from_timestamp(1_000_000, 0).unwrap();
+        let end = DateTime::from_timestamp(1_003_600, 0).unwrap();
+        store.add_interval(qa, start, end).unwrap();
+
+        assert_eq!(store.intervals().len(), 2);
+        assert_eq!(store.last_activity(), Some(&dev));
+    }
+
+    #[test]
+    fn add_interval_rejects_a_non_positive_span() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        let id = id_of(&store, "acme/website/dev");
+
+        let start = DateTime::from_timestamp(1_000_000, 0).unwrap();
+
+        assert!(store.add_interval(id, start, start).is_err());
+        assert_eq!(store.intervals(), []);
+    }
+
     #[test]
     fn add_interval_overlapping_an_interval_is_rejected_and_writes_nothing() {
         let dir = tempdir().unwrap();
-        let now = Utc::now().truncate_to_second();
-        let at = |secs: i64| now + chrono::Duration::seconds(secs);
-        seed_owned(
-            dir.path(),
-            &[
-                project_line("e-a", "p1", "alpha"),
-                interval_line("e-i", "p1", at(-7200), at(-3600)),
-            ],
-        );
-        let before = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(interval_line("e-i", "a1", at(-7200), at(-3600)));
+        seed(dir.path(), &lines);
+        let before = log_contents(dir.path());
         let mut store = store_in(&dir);
-        let alpha = id_of(&store, "alpha");
+        let dev = id_of(&store, "acme/website/dev");
 
-        let result = store.add_interval(alpha, at(-5400), at(-1800));
+        let result = store.add_interval(dev, at(-5400), at(-1800));
 
         assert_eq!(rejected_ids(result), ["e-i"]);
         assert_eq!(store.intervals().len(), 1);
-        let after = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
-        assert_eq!(before, after, "a rejected add must write nothing");
+        assert_eq!(
+            before,
+            log_contents(dir.path()),
+            "a rejected add must write nothing"
+        );
     }
 
     #[test]
     fn add_interval_overlapping_the_session_up_to_now_is_rejected() {
         let dir = tempdir().unwrap();
-        let now = Utc::now().truncate_to_second();
-        let at = |secs: i64| now + chrono::Duration::seconds(secs);
-        seed_owned(
-            dir.path(),
-            &[
-                project_line("e-a", "p1", "alpha"),
-                session_line("e-s", "p1", at(-3600)),
-            ],
-        );
-        let before = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(opened_line("e-s", "a1", at(-3600)));
+        seed(dir.path(), &lines);
+        let before = log_contents(dir.path());
         let mut store = store_in(&dir);
-        let alpha = id_of(&store, "alpha");
+        let dev = id_of(&store, "acme/website/dev");
 
-        let err = store.add_interval(alpha, at(-1800), at(-600)).unwrap_err();
+        let err = store.add_interval(dev, at(-1800), at(-600)).unwrap_err();
 
         let overlap = err.downcast_ref::<OverlapError>().unwrap();
         assert_eq!(overlap.intervals, []);
         assert_eq!(overlap.session.as_ref().unwrap().start, at(-3600));
         assert_eq!(store.intervals(), []);
-        let after = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
-        assert_eq!(before, after, "a rejected add must write nothing");
+        assert_eq!(
+            before,
+            log_contents(dir.path()),
+            "a rejected add must write nothing"
+        );
     }
 
     #[test]
     fn add_interval_in_the_future_is_accepted_while_a_session_is_open() {
         let dir = tempdir().unwrap();
-        let now = Utc::now().truncate_to_second();
-        let at = |secs: i64| now + chrono::Duration::seconds(secs);
-        seed_owned(
-            dir.path(),
-            &[
-                project_line("e-a", "p1", "alpha"),
-                session_line("e-s", "p1", at(-3600)),
-            ],
-        );
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(opened_line("e-s", "a1", at(-3600)));
+        seed(dir.path(), &lines);
         let mut store = store_in(&dir);
-        let alpha = id_of(&store, "alpha");
+        let dev = id_of(&store, "acme/website/dev");
 
-        store.add_interval(alpha, at(3600), at(7200)).unwrap();
+        store.add_interval(dev, at(3600), at(7200)).unwrap();
 
         assert_eq!(store.intervals().len(), 1);
         assert!(store.session().is_some());
@@ -696,47 +1259,36 @@ mod tests {
     #[test]
     fn add_interval_touching_an_interval_on_either_side_is_accepted() {
         let dir = tempdir().unwrap();
-        let now = Utc::now().truncate_to_second();
-        let at = |secs: i64| now + chrono::Duration::seconds(secs);
-        seed_owned(
-            dir.path(),
-            &[
-                project_line("e-a", "p1", "alpha"),
-                interval_line("e-i", "p1", at(-7200), at(-3600)),
-            ],
-        );
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(interval_line("e-i", "a1", at(-7200), at(-3600)));
+        seed(dir.path(), &lines);
         let mut store = store_in(&dir);
-        let alpha = id_of(&store, "alpha");
+        let dev = id_of(&store, "acme/website/dev");
 
         store
-            .add_interval(alpha.clone(), at(-10800), at(-7200))
+            .add_interval(dev.clone(), at(-10800), at(-7200))
             .unwrap();
-        store.add_interval(alpha, at(-3600), at(-1800)).unwrap();
+        store.add_interval(dev, at(-3600), at(-1800)).unwrap();
 
         assert_eq!(store.intervals().len(), 3);
     }
 
     #[test]
-    fn add_interval_reports_every_overlap_in_start_order_whatever_the_project() {
+    fn add_interval_reports_every_overlap_in_start_order_whatever_the_activity() {
         let dir = tempdir().unwrap();
-        let now = Utc::now().truncate_to_second();
-        let at = |secs: i64| now + chrono::Duration::seconds(secs);
-        seed_owned(
-            dir.path(),
-            &[
-                project_line("e-a", "p1", "alpha"),
-                project_line("e-b", "p2", "beta"),
-                // Recorded out of start order, on the same, another and an unknown project.
-                interval_line("e-late", "ghost", at(-3000), at(-2400)),
-                interval_line("e-early", "p1", at(-9000), at(-7000)),
-                interval_line("e-mid", "p2", at(-6000), at(-5000)),
-                interval_line("e-clear", "p2", at(-1200), at(-600)),
-            ],
-        );
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev"), ("a2", "qa")]);
+        // Recorded out of start order, on the same, another and an unknown activity.
+        lines.push(interval_line("e-late", "ghost", at(-3000), at(-2400)));
+        lines.push(interval_line("e-early", "a1", at(-9000), at(-7000)));
+        lines.push(interval_line("e-mid", "a2", at(-6000), at(-5000)));
+        lines.push(interval_line("e-clear", "a2", at(-1200), at(-600)));
+        seed(dir.path(), &lines);
         let mut store = store_in(&dir);
-        let alpha = id_of(&store, "alpha");
+        let dev = id_of(&store, "acme/website/dev");
 
-        let result = store.add_interval(alpha, at(-8000), at(-2700));
+        let result = store.add_interval(dev, at(-8000), at(-2700));
 
         assert_eq!(rejected_ids(result), ["e-early", "e-mid", "e-late"]);
         assert_eq!(store.intervals().len(), 4);
@@ -745,48 +1297,41 @@ mod tests {
     #[test]
     fn open_session_inside_an_interval_is_rejected() {
         let dir = tempdir().unwrap();
-        let now = Utc::now().truncate_to_second();
-        let at = |secs: i64| now + chrono::Duration::seconds(secs);
-        seed_owned(
-            dir.path(),
-            &[
-                project_line("e-a", "p1", "alpha"),
-                interval_line("e-i", "p1", at(-3600), at(3600)),
-            ],
-        );
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(interval_line("e-i", "a1", at(-3600), at(3600)));
+        seed(dir.path(), &lines);
         let mut store = store_in(&dir);
-        let alpha = id_of(&store, "alpha");
+        let dev = id_of(&store, "acme/website/dev");
 
-        assert_eq!(rejected_ids(store.open_session(alpha)), ["e-i"]);
+        assert_eq!(rejected_ids(store.open_session(dev)), ["e-i"]);
         assert!(store.session().is_none());
     }
 
     #[test]
     fn rejected_switch_writes_nothing_and_leaves_the_old_session_open() {
         let dir = tempdir().unwrap();
-        let now = Utc::now().truncate_to_second();
-        let at = |secs: i64| now + chrono::Duration::seconds(secs);
-        seed_owned(
-            dir.path(),
-            &[
-                project_line("e-a", "p1", "alpha"),
-                project_line("e-b", "p2", "beta"),
-                session_line("e-s", "p1", at(-7200)),
-                interval_line("e-i", "p2", at(1800), at(3600)),
-            ],
-        );
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev"), ("a2", "qa")]);
+        lines.push(opened_line("e-s", "a1", at(-7200)));
+        lines.push(interval_line("e-i", "a2", at(1800), at(3600)));
         // Hand-seed an interval containing now: the API would refuse it against the session.
-        let mut lines = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
-        lines.push_str(&interval_line("e-now", "ghost", at(-60), at(60)));
-        lines.push('\n');
-        std::fs::write(dir.path().join(FILE_NAME), &lines).unwrap();
+        lines.push(interval_line("e-now", "ghost", at(-60), at(60)));
+        seed(dir.path(), &lines);
+        let before = log_contents(dir.path());
         let mut store = store_in(&dir);
-        let beta = id_of(&store, "beta");
+        let qa = id_of(&store, "acme/website/qa");
 
-        assert_eq!(rejected_ids(store.open_session(beta)), ["e-now"]);
-        assert_eq!(store.session().unwrap().project_id, id_of(&store, "alpha"));
-        let after = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
-        assert_eq!(lines, after, "a rejected switch must write nothing");
+        assert_eq!(rejected_ids(store.open_session(qa)), ["e-now"]);
+        assert_eq!(
+            store.session().unwrap().activity_id,
+            id_of(&store, "acme/website/dev")
+        );
+        assert_eq!(
+            before,
+            log_contents(dir.path()),
+            "a rejected switch must write nothing"
+        );
     }
 
     #[test]
@@ -795,20 +1340,15 @@ mod tests {
         // was seeded to end at; otherwise the boundary would not really have been tested.
         for _ in 0..5 {
             let dir = tempdir().unwrap();
-            let now = Utc::now().truncate_to_second();
-            let at = |secs: i64| now + chrono::Duration::seconds(secs);
-            seed_owned(
-                dir.path(),
-                &[
-                    project_line("e-a", "p1", "alpha"),
-                    interval_line("e-past", "p1", at(-3600), now),
-                    interval_line("e-future", "p1", at(3600), at(7200)),
-                ],
-            );
+            let (now, at) = clock();
+            let mut lines = acme_website(&[("a1", "dev")]);
+            lines.push(interval_line("e-past", "a1", at(-3600), now));
+            lines.push(interval_line("e-future", "a1", at(3600), at(7200)));
+            seed(dir.path(), &lines);
             let mut store = store_in(&dir);
-            let alpha = id_of(&store, "alpha");
+            let dev = id_of(&store, "acme/website/dev");
 
-            let closed = store.open_session(alpha).unwrap();
+            let closed = store.open_session(dev).unwrap();
 
             if store.session().unwrap().start == now {
                 assert!(closed.is_none());
@@ -821,18 +1361,13 @@ mod tests {
     #[test]
     fn close_session_records_as_punched_and_reports_intervals_it_ran_into() {
         let dir = tempdir().unwrap();
-        let now = Utc::now().truncate_to_second();
-        let at = |secs: i64| now + chrono::Duration::seconds(secs);
-        seed_owned(
-            dir.path(),
-            &[
-                project_line("e-a", "p1", "alpha"),
-                session_line("e-s", "p1", at(-7200)),
-                // Added before the session began, as planned time; the session then ran into it.
-                interval_line("e-i", "p1", at(-3600), at(-1800)),
-                interval_line("e-future", "p1", at(1800), at(3600)),
-            ],
-        );
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(opened_line("e-s", "a1", at(-7200)));
+        // Added before the session began, as planned time; the session then ran into it.
+        lines.push(interval_line("e-i", "a1", at(-3600), at(-1800)));
+        lines.push(interval_line("e-future", "a1", at(1800), at(3600)));
+        seed(dir.path(), &lines);
         let mut store = store_in(&dir);
 
         let closed = store.close_session().unwrap();
@@ -851,52 +1386,30 @@ mod tests {
     #[test]
     fn accepted_switch_reports_intervals_the_closed_session_ran_into() {
         let dir = tempdir().unwrap();
-        let now = Utc::now().truncate_to_second();
-        let at = |secs: i64| now + chrono::Duration::seconds(secs);
-        seed_owned(
-            dir.path(),
-            &[
-                project_line("e-a", "p1", "alpha"),
-                project_line("e-b", "p2", "beta"),
-                session_line("e-s", "p1", at(-7200)),
-                interval_line("e-i", "p2", at(-3600), at(-1800)),
-            ],
-        );
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev"), ("a2", "qa")]);
+        lines.push(opened_line("e-s", "a1", at(-7200)));
+        lines.push(interval_line("e-i", "a2", at(-3600), at(-1800)));
+        seed(dir.path(), &lines);
         let mut store = store_in(&dir);
-        let beta = id_of(&store, "beta");
+        let qa = id_of(&store, "acme/website/qa");
 
-        let closed = store.open_session(beta.clone()).unwrap().unwrap();
+        let closed = store.open_session(qa.clone()).unwrap().unwrap();
 
         assert_eq!(closed.interval.id.to_string(), "e-s");
         assert_eq!(ids(&closed.overlaps), ["e-i"]);
-        assert_eq!(store.session().unwrap().project_id, beta);
+        assert_eq!(store.session().unwrap().activity_id, qa);
     }
 
-    #[test]
-    fn log_seeded_with_an_overlap_still_opens_with_every_interval() {
-        let dir = tempdir().unwrap();
-        let now = Utc::now().truncate_to_second();
-        let at = |secs: i64| now + chrono::Duration::seconds(secs);
-        seed_owned(
-            dir.path(),
-            &[
-                project_line("e-a", "p1", "alpha"),
-                interval_line("e-1", "p1", at(-7200), at(-3600)),
-                interval_line("e-2", "p1", at(-5400), at(-1800)),
-            ],
-        );
-
-        let store = store_in(&dir);
-
-        assert_eq!(ids(store.intervals()), ["e-1", "e-2"]);
-    }
+    // --- Replay ---------------------------------------------------------------------------------
 
     #[test]
     fn state_survives_reopen() {
         let dir = tempdir().unwrap();
         let id = {
             let mut store = store_in(&dir);
-            let id = store.add_project(name("alpha")).unwrap().id.clone();
+            store.create_activity("acme/website/dev").unwrap();
+            let id = id_of(&store, "acme/website/dev");
             store.open_session(id.clone()).unwrap();
             store.close_session().unwrap();
             id
@@ -904,81 +1417,169 @@ mod tests {
 
         let store = store_in(&dir);
 
+        assert_eq!(paths(&store), ["acme/website/dev"]);
+        assert_eq!(id_of(&store, "acme/website/dev"), id);
         assert_eq!(store.intervals().len(), 1);
-        assert_eq!(store.intervals()[0].project_id, id);
-        assert_eq!(store.last_project().unwrap().id, id);
+        assert_eq!(store.intervals()[0].activity_id, id);
+        assert_eq!(store.last_activity(), Some(&id));
         assert!(store.session().is_none());
     }
 
     #[test]
-    fn derived_interval_inherits_the_start_event_id() {
+    fn elements_take_the_id_of_the_event_that_created_them() {
         let dir = tempdir().unwrap();
-        seed(
-            dir.path(),
-            &[
-                r#"{"v":1,"id":"e-proj","ts":1000,"event":{"type":"ProjectCreated","data":{"project_id":"p1","name":"alpha"}}}"#,
-                r#"{"v":1,"id":"e-start","ts":2000,"event":{"type":"SessionOpened","data":{"project_id":"p1","at":2000}}}"#,
-                r#"{"v":1,"id":"e-stop","ts":5600,"event":{"type":"SessionClosed","data":{"at":5600}}}"#,
-            ],
-        );
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(opened_line(
+            "e-start",
+            "a1",
+            DateTime::from_timestamp(2000, 0).unwrap(),
+        ));
+        lines.push(closed_line(
+            "e-stop",
+            "e-start",
+            DateTime::from_timestamp(5600, 0).unwrap(),
+        ));
+        seed(dir.path(), &lines);
 
         let store = store_in(&dir);
 
-        assert_eq!(store.intervals().len(), 1);
-        assert_eq!(store.intervals()[0].id.to_string(), "e-start");
-    }
-
-    #[test]
-    // Logs written before the Timer* -> Session* rename must keep reporting their time.
-    fn pre_rename_event_names_are_still_read() {
-        let dir = tempdir().unwrap();
-        seed(
-            dir.path(),
-            &[
-                r#"{"v":1,"id":"e-proj","ts":1000,"event":{"type":"ProjectCreated","data":{"project_id":"p1","name":"alpha"}}}"#,
-                r#"{"v":1,"id":"e-start","ts":2000,"event":{"type":"TimerStarted","data":{"project_id":"p1","at":2000}}}"#,
-                r#"{"v":1,"id":"e-stop","ts":5600,"event":{"type":"TimerStopped","data":{"at":5600}}}"#,
-            ],
-        );
-
-        let store = store_in(&dir);
-
-        assert_eq!(store.intervals().len(), 1);
+        assert_eq!(id_of(&store, "acme/website/dev").to_string(), "a1");
+        assert_eq!(ids(store.intervals()), ["e-start"]);
         assert!(store.session().is_none());
-        assert_eq!(store.last_project().unwrap().name.as_str(), "alpha");
     }
 
     #[test]
-    fn interval_with_unknown_project_is_kept_but_unresolved() {
+    fn v1_lines_are_skipped() {
         let dir = tempdir().unwrap();
+        let mut lines = vec![
+            r#"{"v":1,"id":"e1","ts":1000,"event":{"type":"ProjectCreated","data":{"project_id":"p1","name":"alpha"}}}"#.to_string(),
+            r#"{"v":1,"id":"e2","ts":2000,"event":{"type":"TimerStarted","data":{"project_id":"p1","at":2000}}}"#.to_string(),
+            r#"{"v":1,"id":"e3","ts":5600,"event":{"type":"TimerStopped","data":{"at":5600}}}"#.to_string(),
+        ];
+        lines.extend(acme_website(&[("a1", "dev")]));
+        seed(dir.path(), &lines);
+
+        let store = store_in(&dir);
+
+        assert_eq!(paths(&store), ["acme/website/dev"]);
+        assert_eq!(store.intervals(), []);
+        assert!(store.session().is_none());
+    }
+
+    #[test]
+    fn time_on_an_unknown_activity_is_kept_under_a_placeholder_path() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
         seed(
             dir.path(),
-            &[
-                r#"{"v":1,"id":"e1","ts":1000,"event":{"type":"IntervalCreated","data":{"project_id":"ghost","start":1000,"end":4600}}}"#,
-            ],
+            &[interval_line("e1", "ghost", at(-3600), at(-60))],
         );
 
         let store = store_in(&dir);
 
         assert_eq!(store.intervals().len(), 1, "time must never be dropped");
-        assert!(store.project(&store.intervals()[0].project_id).is_none());
+        assert_eq!(
+            store.activity_path(&store.intervals()[0].activity_id),
+            "<unknown>/<unknown>/<unknown>"
+        );
     }
 
     #[test]
-    fn unrecognized_event_is_skipped() {
+    fn elements_under_an_unknown_parent_are_skipped() {
         let dir = tempdir().unwrap();
         seed(
             dir.path(),
             &[
-                r#"{"v":1,"id":"e1","ts":1000,"event":{"type":"ProjectCreated","data":{"project_id":"p1","name":"alpha"}}}"#,
-                r#"{"v":1,"id":"e2","ts":2000,"event":{"type":"ProjectRenamed","data":{"project_id":"p1","name":"beta"}}}"#,
-                r#"{"v":1,"id":"e3","ts":3000,"event":{"type":"IntervalCreated","data":{"project_id":"p1","start":3000,"end":6600}}}"#,
+                project_line("p-orphan", "ghost", "website"),
+                activity_line("a-orphan", "p-orphan", "dev"),
+                customer_line("c1", "acme"),
+                project_line("p1", "c1", "website"),
+                activity_line("a1", "p1", "dev"),
             ],
         );
 
         let store = store_in(&dir);
 
-        assert_eq!(store.projects().list().count(), 1);
+        assert_eq!(paths(&store), ["acme/website/dev"]);
+    }
+
+    #[test]
+    fn a_second_session_opened_is_skipped() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev"), ("a2", "qa")]);
+        lines.push(opened_line("s1", "a1", at(-3600)));
+        lines.push(opened_line("s2", "a2", at(-1800)));
+        seed(dir.path(), &lines);
+
+        let store = store_in(&dir);
+
+        let session = store.session().unwrap();
+        assert_eq!(
+            store.activity_path(&session.activity_id),
+            "acme/website/dev"
+        );
+        assert_eq!(session.start, at(-3600));
+    }
+
+    #[test]
+    fn closing_a_session_that_is_not_open_is_skipped() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(opened_line("s1", "a1", at(-3600)));
+        lines.push(closed_line("x1", "ghost", at(-1800)));
+        seed(dir.path(), &lines);
+
+        let store = store_in(&dir);
+
+        assert!(store.session().is_some());
+        assert_eq!(store.intervals(), []);
+    }
+
+    #[test]
+    fn names_that_collide_on_replay_are_kept_and_ambiguous() {
+        let dir = tempdir().unwrap();
+        seed(dir.path(), &acme_website(&[("a1", "dev"), ("a2", "DEV")]));
+        let mut store = store_in(&dir);
+
+        assert_eq!(store.activities().len(), 2);
+        let err = store.resolve_activity("acme/website/dev").unwrap_err();
+        let ResolveError::Ambiguous { matches, .. } = err.downcast_ref().unwrap() else {
+            panic!("expected ambiguous: {err}");
+        };
+        assert_eq!(matches.len(), 2);
+
+        // A sibling that collides on replay still blocks a new one with that name.
+        assert!(store.create_activity("acme/website/dev").is_err());
+    }
+
+    #[test]
+    fn an_event_with_an_invalid_name_is_skipped() {
+        let dir = tempdir().unwrap();
+        seed(
+            dir.path(),
+            &[customer_line("c0", "bad name"), customer_line("c1", "acme")],
+        );
+        let mut store = store_in(&dir);
+
+        assert_eq!(
+            store.create_project("acme/website").unwrap(),
+            [created(Kind::Project, "acme/website")]
+        );
+    }
+
+    #[test]
+    fn unrecognized_event_is_skipped() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(line("e2", "SomethingNew", r#"{"x":1}"#));
+        lines.push(interval_line("e3", "a1", at(-3600), at(-60)));
+        seed(dir.path(), &lines);
+
+        let store = store_in(&dir);
+
         assert_eq!(
             store.intervals().len(),
             1,
@@ -992,26 +1593,25 @@ mod tests {
         seed(
             dir.path(),
             &[
-                r#"{"v":99,"id":"e1","ts":1000,"event":{"type":"ProjectCreated","data":{"project_id":"p1","name":"alpha"}}}"#,
-                r#"{"v":1,"id":"e2","ts":2000,"event":{"type":"ProjectCreated","data":{"project_id":"p2","name":"beta"}}}"#,
+                customer_line("c1", "acme").replace(r#""v":2"#, r#""v":99"#),
+                customer_line("c2", "globex"),
             ],
         );
+        let mut store = store_in(&dir);
 
-        let store = store_in(&dir);
-
-        assert_eq!(store.projects().list().count(), 1);
-        assert!(store.projects().contains_name("beta"));
+        assert_eq!(
+            store.create_customer("acme").unwrap(),
+            [created(Kind::Customer, "acme")]
+        );
     }
 
     #[test]
     fn corrupt_line_before_the_end_is_fatal() {
         let dir = tempdir().unwrap();
+        let good = customer_line("c2", "globex");
         seed(
             dir.path(),
-            &[
-                r#"{"v":1,"id":"e1","ts":1000,"event":{"type":"ProjectCreated","data":{"project_id":"p1","na"#,
-                r#"{"v":1,"id":"e2","ts":2000,"event":{"type":"ProjectCreated","data":{"project_id":"p2","name":"beta"}}}"#,
-            ],
+            &[good[..good.len() - 10].to_string(), good.clone()],
         );
 
         assert!(Store::open(&StoreRoot::specified(dir.path())).is_err());
@@ -1020,33 +1620,32 @@ mod tests {
     #[test]
     fn torn_trailing_line_is_skipped_then_repaired() {
         let dir = tempdir().unwrap();
-        let good = r#"{"v":1,"id":"e1","ts":1000,"event":{"type":"ProjectCreated","data":{"project_id":"p1","name":"alpha"}}}"#;
+        let good = customer_line("c1", "acme");
 
         // A crash mid-append leaves a partial final line with no newline terminator.
         std::fs::write(
             dir.path().join(FILE_NAME),
-            format!("{good}\n{{\"v\":1,\"id\":\"e2\",\"ts\":20"),
+            format!("{good}\n{{\"v\":2,\"id\":\"e2\",\"ts\":20"),
         )
         .unwrap();
 
         let mut store = store_in(&dir);
 
-        assert_eq!(store.projects().list().count(), 1, "good lines still load");
+        store.create_customer("globex").unwrap();
 
-        store.add_project(name("beta")).unwrap();
-
-        let contents = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        let contents = log_contents(dir.path());
         assert!(
             !contents.contains(r#""ts":20"#),
             "torn tail must be dropped"
         );
         assert_eq!(
             event_types(dir.path()),
-            ["ProjectCreated", "ProjectCreated"]
+            ["CustomerCreated", "CustomerCreated"]
         );
 
-        // Re-opening sees a clean log with both projects and no warning-worthy remnant.
-        let reopened = store_in(&dir);
-        assert_eq!(reopened.projects().list().count(), 2);
+        // Re-opening sees a clean log with both customers.
+        let mut reopened = store_in(&dir);
+        assert!(reopened.create_customer("acme").is_err());
+        assert!(reopened.create_customer("globex").is_err());
     }
 }
