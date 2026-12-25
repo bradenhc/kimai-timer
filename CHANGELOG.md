@@ -17,6 +17,9 @@ and this project adheres to
   and project, printing one line for each thing it created.
   `kt new --customer <name>` and `kt new --project <customer/project>` create
   just that element.
+- `kt in` and `kt add` accept the end of an activity path, such as `website/dev`
+  or `dev`, when exactly one activity matches. An ambiguous path lists every
+  full path it matches, and an unknown one suggests similar full paths.
 
 ### Changed
 

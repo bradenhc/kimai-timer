@@ -14,14 +14,15 @@ use colored::Colorize;
 use inquire::{DateSelect, Select};
 
 use crate::cmd::explain_overlap;
-use crate::store::Store;
+use crate::store::{Archived, Store};
 
 /// Arguments for the `kt add` subcommand.
 ///
 #[derive(Debug, Parser)]
 #[command(help_template = crate::HELP_TEMPLATE_OPT_ARG, styles = crate::STYLES)]
 pub(crate) struct CommandAdd {
-    /// The full Activity Path to add an interval for (must have been created with `new`).
+    /// The Activity Path, or a Partial Path matching one Local Activity, to add an interval for
+    /// (must have been created with `new`).
     path: Option<String>,
 
     /// Allow selecting dates and times in the future (e.g. for pre-entering PTO or holidays).
@@ -55,7 +56,7 @@ impl CommandAdd {
     ///
     pub(crate) fn execute(self, store: &mut Store) -> Result<()> {
         let activity_id = if let Some(path) = self.path {
-            store.resolve_activity(&path)?
+            store.resolve_activity(&path, Archived::Exclude)?
         } else {
             let mut known = store.activities();
 

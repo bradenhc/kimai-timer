@@ -12,7 +12,7 @@ use clap::Parser;
 use colored::Colorize;
 
 use crate::cmd::{explain_overlap, warn_overlaps};
-use crate::store::{ActivityId, ClosedSession, Store};
+use crate::store::{ActivityId, Archived, ClosedSession, Store};
 
 /// What a Punch In refused for an Overlap tells the user to do while a session is open.
 const OPEN_SESSION_HINT: &str = "Punch out with `kt out`, then correct the interval.";
@@ -22,7 +22,8 @@ const OPEN_SESSION_HINT: &str = "Punch out with `kt out`, then correct the inter
 #[derive(Debug, Parser)]
 #[command(help_template = crate::HELP_TEMPLATE_OPT_ARG, styles = crate::STYLES)]
 pub(crate) struct CommandIn {
-    /// The full Activity Path to punch in to. When not provided the Last Local Activity is used.
+    /// The Activity Path, or a Partial Path matching one Local Activity, to punch in to. When not
+    /// provided the Last Local Activity is used.
     path: Option<String>,
 }
 
@@ -33,7 +34,7 @@ impl CommandIn {
         match self.path {
             None => Self::resume_last(store),
             Some(path) => {
-                let id = store.resolve_activity(&path)?;
+                let id = store.resolve_activity(&path, Archived::Exclude)?;
                 Self::punch_in(store, id)
             }
         }

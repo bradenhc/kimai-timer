@@ -211,6 +211,65 @@ fn in_out_and_switch_work_on_full_activity_paths() {
 }
 
 #[test]
+fn in_accepts_a_partial_path_that_matches_one_activity() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "Acme/Website/Dev"]).success();
+    kt(&dir, &["new", "acme/app/qa"]).success();
+
+    assert_eq!(
+        stdout(&dir, &["in", "dev"]),
+        "Punched in to Acme/Website/Dev\n"
+    );
+    assert_eq!(
+        stdout(&dir, &["in", "APP/QA"]),
+        "Punched out of Acme/Website/Dev\nPunched in to Acme/app/qa\n"
+    );
+}
+
+#[test]
+fn in_refuses_an_ambiguous_partial_path_listing_every_match() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["new", "acme/app/dev"]).success();
+    let before = log_lines(&dir);
+
+    let err = failure(&dir, &["in", "dev"]);
+
+    assert!(
+        err.contains(
+            "'dev' matches more than one activity:\n  - acme/app/dev\n  - acme/website/dev"
+        ),
+        "{err}"
+    );
+    assert_eq!(log_lines(&dir), before);
+}
+
+#[test]
+fn the_last_segment_of_a_path_names_an_activity() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+
+    let err = failure(&dir, &["in", "acme/website"]);
+    assert!(err.contains("no activity matches 'acme/website'"), "{err}");
+
+    kt(&dir, &["new", "globex/acme/website"]).success();
+    assert_eq!(
+        stdout(&dir, &["in", "acme/website"]),
+        "Punched in to globex/acme/website\n"
+    );
+}
+
+#[test]
+fn a_typo_gets_a_hint_from_full_activity_paths() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+
+    let err = failure(&dir, &["add", "websit/dev"]);
+
+    assert!(err.contains("did you mean acme/website/dev?"), "{err}");
+}
+
+#[test]
 fn log_shows_one_row_per_activity_path_sorted_ignoring_case() {
     let dir = tempdir().unwrap();
     kt(&dir, &["new", "globex/app/ops"]).success();
