@@ -27,6 +27,12 @@ and this project adheres to
 - `kt rename` renames an activity, or a project or customer with `--project` or
   `--customer`, and prints its old and new full path. Recorded time follows the
   new name. A new name that a sibling already has is refused.
+- `kt archive` and `kt unarchive` hide and restore an activity, or a project or
+  customer with `--project` or `--customer`, together with everything beneath
+  it. Archived activities are left out of `kt list` and of partial paths, and
+  can't be punched in to or have time added. `kt list -a/--all` shows them,
+  tagged `(archived)`. Archived time stays in every report, and unarchiving
+  returns each child to its own state.
 
 ### Changed
 

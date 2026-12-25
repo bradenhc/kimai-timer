@@ -6,14 +6,15 @@
 //! Prints one path per line, sorted ignoring case: full Activity Paths by default, or
 //! `customer/project` and `customer` paths with `--by project` and `--by customer`. The element
 //! holding the Local Session's Local Activity is marked with `*` (green), and the one holding the
-//! Last Local Activity with `-`, giving a quick overview of where you are at a glance.
+//! Last Local Activity with `-`, giving a quick overview of where you are at a glance. Archived
+//! elements are left out unless `-a/--all` is given, which lists them tagged `(archived)`.
 
 use anyhow::Result;
 use clap::Parser;
 use colored::Colorize;
 
 use super::By;
-use crate::store::{Kind, Store};
+use crate::store::{Archived, Kind, Store};
 
 /// Arguments for the `kt list` subcommand.
 ///
@@ -23,6 +24,10 @@ pub(crate) struct CommandList {
     /// List Local Activities, Local Projects or Local Customers.
     #[arg(long, value_enum, default_value_t)]
     by: By,
+
+    /// Also list archived elements, tagged `(archived)`.
+    #[arg(short, long)]
+    all: bool,
 }
 
 impl CommandList {
@@ -35,9 +40,14 @@ impl CommandList {
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn execute(self, store: &Store) -> Result<()> {
         let level = Kind::from(self.by);
-        let paths = store.paths(level);
+        let archived = if self.all {
+            Archived::Include
+        } else {
+            Archived::Exclude
+        };
+        let listed = store.listing(level, archived);
 
-        if paths.is_empty() {
+        if listed.is_empty() {
             let plural = match level {
                 Kind::Customer => "customers",
                 Kind::Project => "projects",
@@ -51,13 +61,15 @@ impl CommandList {
         let current = store.session().map(|s| path_at(&s.activity_id));
         let last = store.last_activity().map(path_at);
 
-        for path in &paths {
+        for l in &listed {
+            let tag = if l.archived { " (archived)" } else { "" };
+            let path = &l.path;
             if current.as_ref() == Some(path) {
-                println!("* {}", path.bold().green());
+                println!("* {}{tag}", path.bold().green());
             } else if last.as_ref() == Some(path) {
-                println!("- {}", path.bold());
+                println!("- {}{tag}", path.bold());
             } else {
-                println!("  {path}");
+                println!("  {path}{tag}");
             }
         }
 

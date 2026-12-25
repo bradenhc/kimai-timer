@@ -11,6 +11,7 @@
 //! Local Project or Local Customer, for the commands that act on any kind of element.
 
 mod add;
+mod archive;
 mod r#in;
 mod list;
 mod log;
@@ -20,6 +21,7 @@ mod rename;
 mod switch;
 
 pub(crate) use add::CommandAdd;
+pub(crate) use archive::{CommandArchive, CommandUnarchive};
 pub(crate) use r#in::CommandIn;
 pub(crate) use list::CommandList;
 pub(crate) use log::CommandLog;

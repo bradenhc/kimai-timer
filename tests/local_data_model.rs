@@ -680,3 +680,195 @@ fn rename_of_a_missing_element_is_skipped_on_replay_with_a_warning() {
     );
     assert!(printed.contains("  acme/website/dev\n"), "{printed}");
 }
+
+#[test]
+fn archiving_a_customer_hides_its_activities_until_listed_with_all() {
+    let dir = tempdir().unwrap();
+    for path in ["acme/website/dev", "acme/app/qa", "globex/app/dev"] {
+        kt(&dir, &["new", path]).success();
+    }
+
+    assert_eq!(
+        stdout(&dir, &["archive", "--customer", "acme"]),
+        "Archived customer acme (2 activities hidden)\n"
+    );
+
+    assert_eq!(stdout(&dir, &["list"]), "  globex/app/dev\n");
+    assert_eq!(
+        stdout(&dir, &["list", "-a"]),
+        "  acme/app/qa (archived)\n  acme/website/dev (archived)\n  globex/app/dev\n"
+    );
+    assert_eq!(stdout(&dir, &["list", "--by", "customer"]), "  globex\n");
+    assert_eq!(
+        stdout(&dir, &["list", "--all", "--by", "customer"]),
+        "  acme (archived)\n  globex\n"
+    );
+
+    // `dev` is no longer ambiguous.
+    assert_eq!(
+        stdout(&dir, &["in", "dev"]),
+        "Punched in to globex/app/dev\n"
+    );
+}
+
+#[test]
+fn unarchiving_a_project_brings_back_only_children_not_archived_themselves() {
+    let dir = tempdir().unwrap();
+    for path in ["acme/website/dev", "acme/website/qa", "acme/website/ops"] {
+        kt(&dir, &["new", path]).success();
+    }
+
+    assert_eq!(
+        stdout(&dir, &["archive", "dev"]),
+        "Archived activity acme/website/dev\n"
+    );
+    assert_eq!(
+        stdout(&dir, &["archive", "--project", "website"]),
+        "Archived project acme/website (2 activities hidden)\n"
+    );
+    assert!(stdout(&dir, &["list"]).starts_with("No activities"));
+
+    // Archived elements are still reachable by Partial Path for unarchive.
+    assert_eq!(
+        stdout(&dir, &["unarchive", "--project", "website"]),
+        "Unarchived project acme/website (2 activities restored)\n"
+    );
+    assert_eq!(
+        stdout(&dir, &["list"]),
+        "  acme/website/ops\n  acme/website/qa\n"
+    );
+}
+
+#[test]
+fn archiving_twice_succeeds_without_writing_anything() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["archive", "dev"]).success();
+    let before = log_lines(&dir);
+
+    assert_eq!(
+        stdout(&dir, &["archive", "dev"]),
+        "activity acme/website/dev is already archived\n"
+    );
+    assert_eq!(
+        stdout(&dir, &["unarchive", "--customer", "acme"]),
+        "customer acme is not archived\n"
+    );
+    assert_eq!(log_lines(&dir), before);
+}
+
+#[test]
+fn no_new_time_or_elements_land_beneath_an_archived_element() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["new", "acme/website/qa"]).success();
+    kt(&dir, &["in", "dev"]).success();
+    kt(&dir, &["out"]).success();
+    kt(&dir, &["archive", "--project", "acme/website"]).success();
+    let before = log_lines(&dir);
+
+    // Even a full path does not match an archived Local Activity.
+    let err = failure(&dir, &["in", "acme/website/dev"]);
+    assert!(
+        err.contains("no activity matches 'acme/website/dev'"),
+        "{err}"
+    );
+
+    // Resuming the Last Local Activity is refused by the Store.
+    let err = failure(&dir, &["in"]);
+    assert!(
+        err.contains("activity 'acme/website/dev' is archived"),
+        "{err}"
+    );
+
+    let day = yesterday();
+    let err = failure(
+        &dir,
+        &[
+            "add",
+            "qa",
+            "--start-date",
+            &day,
+            "--start-time",
+            "09:00",
+            "--end-date",
+            &day,
+            "--end-time",
+            "10:00",
+        ],
+    );
+    assert!(err.contains("no activity matches 'qa'"), "{err}");
+
+    let err = failure(&dir, &["new", "acme/website/ops"]);
+    assert!(
+        err.contains("cannot create beneath archived project 'acme/website'"),
+        "{err}"
+    );
+    assert_eq!(log_lines(&dir), before);
+}
+
+#[test]
+fn switch_back_to_an_archived_last_activity_is_refused() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["new", "globex/app/ops"]).success();
+    kt(&dir, &["in", "dev"]).success();
+    kt(&dir, &["in", "ops"]).success();
+    kt(&dir, &["archive", "dev"]).success();
+
+    let err = failure(&dir, &["switch"]);
+
+    assert!(
+        err.contains("activity 'acme/website/dev' is archived"),
+        "{err}"
+    );
+    assert!(stdout(&dir, &["list"]).contains("* globex/app/ops"));
+}
+
+#[test]
+fn archiving_the_open_sessions_activity_is_refused() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["in", "dev"]).success();
+    let before = log_lines(&dir);
+
+    let err = failure(&dir, &["archive", "--customer", "acme"]);
+
+    assert!(
+        err.contains("cannot archive customer 'acme': the open session is on acme/website/dev"),
+        "{err}"
+    );
+    assert_eq!(log_lines(&dir), before);
+}
+
+#[test]
+fn archived_time_stays_in_the_report() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    add(&dir, "dev", "09:00", "10:00");
+    kt(&dir, &["archive", "--customer", "acme"]).success();
+
+    let table = stdout(&dir, &["log", "--days", "2"]);
+
+    assert!(table.contains("acme/website/dev"), "{table}");
+}
+
+#[test]
+fn new_and_rename_collide_with_an_archived_sibling_and_archived_elements_can_be_renamed() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["new", "acme/website/qa"]).success();
+    kt(&dir, &["archive", "dev"]).success();
+
+    let err = failure(&dir, &["new", "acme/website/DEV"]);
+    assert!(err.contains("already exists"), "{err}");
+
+    let err = failure(&dir, &["rename", "qa", "dev"]);
+    assert!(err.contains("already exists"), "{err}");
+
+    assert_eq!(
+        stdout(&dir, &["rename", "dev", "old-dev"]),
+        "Renamed activity acme/website/dev -> acme/website/old-dev\n"
+    );
+    kt(&dir, &["new", "acme/website/dev"]).success();
+}

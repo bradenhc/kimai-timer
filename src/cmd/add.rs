@@ -58,7 +58,7 @@ impl CommandAdd {
         let activity_id = if let Some(path) = self.path {
             store.resolve_activity(&path, Archived::Exclude)?
         } else {
-            let mut known = store.activities();
+            let mut known = store.activities(Archived::Exclude);
 
             if known.is_empty() {
                 bail!("no activities exist: create one with `kt new`");

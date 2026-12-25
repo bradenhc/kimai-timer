@@ -181,6 +181,42 @@ pub(crate) enum Event {
         name: Name,
     },
 
+    /// A Local Customer was archived. Sets only its own flag.
+    CustomerArchived {
+        /// The Local Customer.
+        customer_id: CustomerId,
+    },
+
+    /// A Local Customer was unarchived. Clears only its own flag.
+    CustomerUnarchived {
+        /// The Local Customer.
+        customer_id: CustomerId,
+    },
+
+    /// A Local Project was archived. Sets only its own flag.
+    ProjectArchived {
+        /// The Local Project.
+        project_id: ProjectId,
+    },
+
+    /// A Local Project was unarchived. Clears only its own flag.
+    ProjectUnarchived {
+        /// The Local Project.
+        project_id: ProjectId,
+    },
+
+    /// A Local Activity was archived. Sets only its own flag.
+    ActivityArchived {
+        /// The Local Activity.
+        activity_id: ActivityId,
+    },
+
+    /// A Local Activity was unarchived. Clears only its own flag.
+    ActivityUnarchived {
+        /// The Local Activity.
+        activity_id: ActivityId,
+    },
+
     /// A Local Customer was renamed.
     CustomerRenamed {
         /// The Local Customer renamed.

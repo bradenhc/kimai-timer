@@ -113,6 +113,27 @@ The new name is a single name, never a path, so a rename never moves anything.
 It is refused if a sibling already has that name, but changing only the case of
 a name is fine.
 
+Nothing is ever deleted, but when work is finished you can hide it with
+`kt archive`, which takes the same targets as `kt rename`. Archiving a customer
+or project hides everything beneath it too, and `kt` prints how many activities
+it hid:
+
+```sh
+kt archive --customer acme
+kt list --all
+kt unarchive --customer acme
+```
+
+Archived activities drop out of `kt list` and of partial paths, so finished work
+never makes an everyday name ambiguous. `kt list -a` (`--all`) shows them too,
+tagged `(archived)`. You cannot punch in, switch or add time to an archived
+activity, create anything beneath an archived customer or project, or archive
+the activity you are punched in to. Time already recorded stays in every report.
+`kt unarchive` brings an element back, and each activity beneath it returns to
+its own state: one you archived on its own stays archived. An archived name
+still counts among its siblings, so rename it first to reuse the name. Running
+either command again changes nothing.
+
 To record work after the fact, use `kt add`. It prompts for anything you leave
 out, including the activity:
 

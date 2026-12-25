@@ -60,13 +60,23 @@ pub(crate) enum Element {
 }
 
 impl Element {
-    /// Returns what kind of element this is.
+    /// Returns the kind of element this is.
     ///
     pub(crate) fn kind(&self) -> Kind {
         match self {
             Self::Customer(_) => Kind::Customer,
             Self::Project(_) => Kind::Project,
             Self::Activity(_) => Kind::Activity,
+        }
+    }
+
+    /// Returns the element's ID, for messages.
+    ///
+    pub(crate) fn id(&self) -> String {
+        match self {
+            Self::Customer(id) => id.to_string(),
+            Self::Project(id) => id.to_string(),
+            Self::Activity(id) => id.to_string(),
         }
     }
 }
@@ -80,6 +90,9 @@ pub(crate) struct Customer {
 
     /// Its name, unique among Local Customers.
     pub(crate) name: Name,
+
+    /// Whether it was archived itself, regardless of any ancestor.
+    pub(crate) archived: bool,
 }
 
 /// A Local Project, belonging to one Local Customer.
@@ -94,6 +107,9 @@ pub(crate) struct Project {
 
     /// Its name, unique within its Local Customer.
     pub(crate) name: Name,
+
+    /// Whether it was archived itself, regardless of any ancestor.
+    pub(crate) archived: bool,
 }
 
 /// A Local Activity, belonging to one Local Project: the only thing time is tracked against.
@@ -108,6 +124,9 @@ pub(crate) struct Activity {
 
     /// Its name, unique within its Local Project.
     pub(crate) name: Name,
+
+    /// Whether it was archived itself, regardless of any ancestor.
+    pub(crate) archived: bool,
 }
 
 /// The names along a Local Activity's path, with [`UNKNOWN_SEGMENT`] for any the Event Log does
@@ -269,6 +288,63 @@ impl Hierarchy {
         }
     }
 
+    /// Returns whether a known element was archived itself, or `None` if it is unknown.
+    ///
+    pub(crate) fn own_archived(&self, element: &Element) -> Option<bool> {
+        match element {
+            Element::Customer(id) => self.customers.get(id).map(|c| c.archived),
+            Element::Project(id) => self.projects.get(id).map(|p| p.archived),
+            Element::Activity(id) => self.activities.get(id).map(|a| a.archived),
+        }
+    }
+
+    /// Sets a known element's own archived flag, returning `false` if the element is unknown.
+    ///
+    pub(crate) fn set_archived(&mut self, element: &Element, archived: bool) -> bool {
+        let flag = match element {
+            Element::Customer(id) => self.customers.get_mut(id).map(|c| &mut c.archived),
+            Element::Project(id) => self.projects.get_mut(id).map(|p| &mut p.archived),
+            Element::Activity(id) => self.activities.get_mut(id).map(|a| &mut a.archived),
+        };
+        let Some(flag) = flag else {
+            return false;
+        };
+        *flag = archived;
+        true
+    }
+
+    /// Returns whether an element counts as archived: it or any known ancestor was archived.
+    ///
+    pub(crate) fn is_archived(&self, element: &Element) -> bool {
+        match element {
+            Element::Customer(id) => self.customers.get(id).is_some_and(|c| c.archived),
+            Element::Project(id) => self.projects.get(id).is_some_and(|p| {
+                p.archived || self.is_archived(&Element::Customer(p.customer_id.clone()))
+            }),
+            Element::Activity(id) => self.activities.get(id).is_some_and(|a| {
+                a.archived || self.is_archived(&Element::Project(a.project_id.clone()))
+            }),
+        }
+    }
+
+    /// Returns whether `element` is `ancestor` or lies beneath it.
+    ///
+    pub(crate) fn is_within(&self, element: &Element, ancestor: &Element) -> bool {
+        if element == ancestor {
+            return true;
+        }
+        match element {
+            Element::Customer(_) => false,
+            Element::Project(id) => self.projects.get(id).is_some_and(|p| {
+                self.is_within(&Element::Customer(p.customer_id.clone()), ancestor)
+            }),
+            Element::Activity(id) => self
+                .activities
+                .get(id)
+                .is_some_and(|a| self.is_within(&Element::Project(a.project_id.clone()), ancestor)),
+        }
+    }
+
     /// Returns the names along the path of a known element, from its Local Customer down to the
     /// element itself, or `None` if the element or one of its ancestors is unknown.
     ///
@@ -333,29 +409,6 @@ impl Hierarchy {
         self.activities
             .values()
             .filter(move |a| a.project_id == *project && a.name.matches(name))
-    }
-
-    /// Returns the path of every element of one kind, in no particular order. Elements whose
-    /// names collide each get a path, so a path can appear more than once.
-    ///
-    pub(crate) fn paths(&self, kind: Kind) -> Vec<String> {
-        match kind {
-            Kind::Customer => self
-                .customers
-                .values()
-                .map(|c| c.name.to_string())
-                .collect(),
-            Kind::Project => self
-                .projects
-                .keys()
-                .map(|id| self.project_names(id).path(Kind::Project))
-                .collect(),
-            Kind::Activity => self
-                .activities
-                .keys()
-                .map(|id| self.activity_path(id))
-                .collect(),
-        }
     }
 
     /// Returns the Activity Path of a Local Activity, or a placeholder path made of

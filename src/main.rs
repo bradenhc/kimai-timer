@@ -100,6 +100,9 @@ pub(crate) enum Command {
     #[clap(visible_alias = "a")]
     Add(cmd::CommandAdd),
 
+    /// Hide an activity, project or customer going forward
+    Archive(cmd::CommandArchive),
+
     /// List every activity by its full path
     #[clap(visible_alias = "ls")]
     List(cmd::CommandList),
@@ -126,6 +129,9 @@ pub(crate) enum Command {
     /// Switch between the current and last activity
     #[clap(visible_alias = "s")]
     Switch(cmd::CommandSwitch),
+
+    /// Show an archived activity, project or customer again
+    Unarchive(cmd::CommandUnarchive),
 }
 
 /// Entry point: runs the application and maps any error to a non-zero exit code.
@@ -156,6 +162,7 @@ fn run_main() -> Result<()> {
     // Commands that only read borrow the store immutably; the rest need to append to the log.
     match config.command {
         Command::Add(cmd) => cmd.execute(&mut store),
+        Command::Archive(cmd) => cmd.execute(&mut store),
         Command::List(cmd) => cmd.execute(&store),
         Command::Log(cmd) => cmd.execute(&store),
         Command::In(cmd) => cmd.execute(&mut store),
@@ -163,5 +170,6 @@ fn run_main() -> Result<()> {
         Command::Out(cmd) => cmd.execute(&mut store),
         Command::Rename(cmd) => cmd.execute(&mut store),
         Command::Switch(cmd) => cmd.execute(&mut store),
+        Command::Unarchive(cmd) => cmd.execute(&mut store),
     }
 }

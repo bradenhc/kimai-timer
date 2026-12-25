@@ -10,12 +10,17 @@
 //! store would produce.
 //!
 //! Rules split between the two paths. Writes enforce every rule: valid names, unique names among
-//! siblings, no Overlap. Replay applies only structural ones, so a damaged or merged log still
-//! loads: it skips, with a warning, an element created under an unknown parent, a rename of an
-//! unknown element, a second `SessionOpened` while one is open, and a close of a Local Session
-//! that is not open. It never
-//! drops time: a period on an unknown Local Activity is kept and reported under a placeholder
-//! path. Names that collide after replay are kept, and lookups report them as ambiguous.
+//! siblings (archived ones included), no Overlap, no new time on an archived Local Activity, no
+//! creating beneath an archived ancestor, and no archiving the open Local Session's Local
+//! Activity. Replay applies only structural ones, so a damaged or merged log still loads: it
+//! skips, with a warning, an element created under an unknown parent, a rename, archive or
+//! unarchive of an unknown element, a second `SessionOpened` while one is open, and a close of a
+//! Local Session that is not open. It never drops time: a period on an unknown Local Activity is
+//! kept and reported under a placeholder path. Names that collide after replay are kept, and
+//! lookups report them as ambiguous.
+//!
+//! An element counts as archived if it or any ancestor was archived itself. Archive and Unarchive
+//! change only the element's own flag, so unarchiving a parent returns each child to its own state.
 
 mod event;
 mod fs;
@@ -149,15 +154,14 @@ impl Store {
     /// suggestions), or ambiguous (listing the full path of every match), which includes names
     /// that collided in a merged log.
     ///
-    pub(crate) fn resolve(&self, path: &str, kind: Kind, _archived: Archived) -> Result<Element> {
-        // Nothing can be archived yet, so both settings match the same elements.
-
+    pub(crate) fn resolve(&self, path: &str, kind: Kind, archived: Archived) -> Result<Element> {
         let h = &self.state.hierarchy;
         let segments: Vec<&str> = path.split(SEPARATOR).collect();
 
         let mut matches: Vec<Element> = h
             .elements(kind)
             .into_iter()
+            .filter(|e| archived.admits(h.is_archived(e)))
             .filter(|e| h.names(e).is_some_and(|names| ends_with(&names, &segments)))
             .collect();
 
@@ -167,7 +171,7 @@ impl Store {
             0 => Err(ResolveError::NotFound {
                 kind,
                 path: path.to_string(),
-                suggestions: self.suggestions(path, kind),
+                suggestions: self.suggestions(path, kind, archived),
             }
             .into()),
 
@@ -209,11 +213,24 @@ impl Store {
         self.state.hierarchy.activity_names(id)
     }
 
-    /// Returns the path of every element of one kind, sorted ignoring case.
+    /// Returns every element of one kind with its full path and archived status, sorted by path
+    /// ignoring case. Elements whose names collide each get an entry, so a path can appear more
+    /// than once.
     ///
-    pub(crate) fn paths(&self, kind: Kind) -> Vec<String> {
-        let mut all = self.state.hierarchy.paths(kind);
-        all.sort_by_cached_key(|path| path.to_ascii_lowercase());
+    /// `archived` says whether archived elements, directly or through an ancestor, are included.
+    ///
+    pub(crate) fn listing(&self, kind: Kind, archived: Archived) -> Vec<Listed> {
+        let h = &self.state.hierarchy;
+        let mut all: Vec<Listed> = h
+            .elements(kind)
+            .into_iter()
+            .map(|e| Listed {
+                path: h.path(&e),
+                archived: h.is_archived(&e),
+            })
+            .filter(|l| archived.admits(l.archived))
+            .collect();
+        all.sort_by_cached_key(|l| l.path.to_ascii_lowercase());
         all
     }
 
@@ -226,10 +243,14 @@ impl Store {
 
     /// Returns every Local Activity with its Activity Path, sorted by path ignoring case.
     ///
-    pub(crate) fn activities(&self) -> Vec<(ActivityId, String)> {
+    /// `archived` says whether archived Local Activities, directly or through an ancestor, are
+    /// included.
+    ///
+    pub(crate) fn activities(&self, archived: Archived) -> Vec<(ActivityId, String)> {
         let h = &self.state.hierarchy;
         let mut all: Vec<(ActivityId, String)> = h
             .activities()
+            .filter(|a| archived.admits(h.is_archived(&Element::Activity(a.id.clone()))))
             .map(|a| (a.id.clone(), h.activity_path(&a.id)))
             .collect();
         all.sort_by_cached_key(|(_, path)| path.to_ascii_lowercase());
@@ -276,7 +297,7 @@ impl Store {
     /// it is reported in the returned [`ClosedSession`] instead.
     ///
     pub(crate) fn open_session(&mut self, id: ActivityId) -> Result<Option<ClosedSession>> {
-        self.require_activity(&id)?;
+        self.require_trackable(&id)?;
 
         let at = Utc::now().truncate_to_second();
 
@@ -346,7 +367,7 @@ impl Store {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<&Interval> {
-        self.require_activity(&id)?;
+        self.require_trackable(&id)?;
 
         if end <= start {
             bail!("interval end must be after its start");
@@ -376,6 +397,69 @@ impl Store {
             .intervals
             .last()
             .ok_or_else(|| anyhow!("newly added interval is missing from the store"))
+    }
+
+    /// Archives an element, hiding it and everything beneath it going forward.
+    ///
+    /// Sets only the element's own flag. An element already archived itself is left as it is,
+    /// writing no Event. Refused if it would archive the open Local Session's Local Activity.
+    ///
+    pub(crate) fn archive(&mut self, element: &Element) -> Result<StatusChange> {
+        self.set_archived(element, true)
+    }
+
+    /// Unarchives an element, clearing only its own flag so each child keeps its own state.
+    ///
+    /// An element not archived itself is left as it is, writing no Event.
+    ///
+    pub(crate) fn unarchive(&mut self, element: &Element) -> Result<StatusChange> {
+        self.set_archived(element, false)
+    }
+
+    /// Sets an element's own archived flag, counting the Local Activities whose status changed.
+    ///
+    fn set_archived(&mut self, element: &Element, archived: bool) -> Result<StatusChange> {
+        let h = &self.state.hierarchy;
+        let Some(own) = h.own_archived(element) else {
+            bail!("no {} with ID {}", element.kind(), element.id());
+        };
+        if own == archived {
+            return Ok(StatusChange {
+                changed: false,
+                activities: 0,
+            });
+        }
+
+        if archived
+            && let Some(session) = &self.state.session
+            && h.is_within(&Element::Activity(session.activity_id.clone()), element)
+        {
+            bail!(
+                "cannot archive {} '{}': the open session is on {}",
+                element.kind(),
+                h.path(element),
+                h.activity_path(&session.activity_id)
+            );
+        }
+
+        let before = self.activities(Archived::Exclude).len();
+
+        let event = match (element.clone(), archived) {
+            (Element::Customer(customer_id), true) => Event::CustomerArchived { customer_id },
+            (Element::Project(project_id), true) => Event::ProjectArchived { project_id },
+            (Element::Activity(activity_id), true) => Event::ActivityArchived { activity_id },
+            (Element::Customer(customer_id), false) => Event::CustomerUnarchived { customer_id },
+            (Element::Project(project_id), false) => Event::ProjectUnarchived { project_id },
+            (Element::Activity(activity_id), false) => Event::ActivityUnarchived { activity_id },
+        };
+        self.commit(vec![event])?;
+
+        let after = self.activities(Archived::Exclude).len();
+
+        Ok(StatusChange {
+            changed: true,
+            activities: before.abs_diff(after),
+        })
     }
 
     /// Creates the element of `kind` at the full path `path`, with any missing ancestors.
@@ -413,6 +497,9 @@ impl Store {
 
         let customer = only(h.customers_named(names[0].as_str()), &names[0])?;
         let (customer_id, mut shown) = if let Some(c) = customer {
+            if kind != Kind::Customer {
+                self.require_open_parent(&Element::Customer(c.id.clone()))?;
+            }
             (c.id.clone(), c.name.to_string())
         } else {
             let env = Envelope::new(Event::CustomerCreated {
@@ -430,6 +517,9 @@ impl Store {
 
         let project = only(h.projects_named(&customer_id, names[1].as_str()), &names[1])?;
         let project_id = if let Some(p) = project {
+            if kind != Kind::Project {
+                self.require_open_parent(&Element::Project(p.id.clone()))?;
+            }
             shown = format!("{shown}{SEPARATOR}{}", p.name);
             p.id.clone()
         } else {
@@ -485,11 +575,36 @@ impl Store {
         Ok(created)
     }
 
-    /// Fails unless the Event Log knows the Local Activity.
+    /// Fails unless new time may land on the Local Activity: the Event Log knows it and it is
+    /// not archived, directly or through an ancestor.
     ///
-    fn require_activity(&self, id: &ActivityId) -> Result<()> {
-        if self.state.hierarchy.activity(id).is_none() {
+    /// This is the one rule every write that puts time on a Local Activity goes through.
+    ///
+    fn require_trackable(&self, id: &ActivityId) -> Result<()> {
+        let h = &self.state.hierarchy;
+        if h.activity(id).is_none() {
             bail!("no activity with ID {id}");
+        }
+        if h.is_archived(&Element::Activity(id.clone())) {
+            bail!(
+                "activity '{}' is archived: unarchive it to track time on it",
+                h.activity_path(id)
+            );
+        }
+        Ok(())
+    }
+
+    /// Fails if an existing ancestor of a new element is archived, directly or through its own
+    /// ancestor.
+    ///
+    fn require_open_parent(&self, parent: &Element) -> Result<()> {
+        let h = &self.state.hierarchy;
+        if h.is_archived(parent) {
+            bail!(
+                "cannot create beneath archived {} '{}': unarchive it first",
+                parent.kind(),
+                h.path(parent)
+            );
         }
         Ok(())
     }
@@ -499,13 +614,14 @@ impl Store {
     /// `path` is compared with the same number of trailing segments of each full path, so a
     /// mistyped Partial Path finds the element it was meant to name.
     ///
-    fn suggestions(&self, path: &str, kind: Kind) -> Vec<String> {
+    fn suggestions(&self, path: &str, kind: Kind, archived: Archived) -> Vec<String> {
         let h = &self.state.hierarchy;
         let depth = path.split(SEPARATOR).count();
 
         let mut known: Vec<(String, String)> = h
             .elements(kind)
             .iter()
+            .filter(|e| archived.admits(h.is_archived(e)))
             .filter_map(|e| {
                 let names = h.names(e)?;
                 let tail = &names[names.len().saturating_sub(depth)..];
@@ -647,8 +763,38 @@ pub(crate) enum Archived {
     /// Archived elements never match: for Punch In, Switch, `add` and the targets of `amend`.
     Exclude,
 
-    /// Archived elements match too: for `rename`, `archive` and `unarchive`.
+    /// Archived elements match too: for `rename`, `archive`, `unarchive` and `list --all`.
     Include,
+}
+
+impl Archived {
+    /// Returns whether an element with this archived status may match.
+    ///
+    fn admits(self, archived: bool) -> bool {
+        self == Self::Include || !archived
+    }
+}
+
+/// One element as [`Store::listing`] shows it.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Listed {
+    /// Its full path.
+    pub(crate) path: String,
+
+    /// Whether it counts as archived, directly or through an ancestor.
+    pub(crate) archived: bool,
+}
+
+/// What archiving or unarchiving an element changed.
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StatusChange {
+    /// Whether the element's own flag changed; `false` when it was already in that state.
+    pub(crate) changed: bool,
+
+    /// How many Local Activities were hidden or restored, the element itself included.
+    pub(crate) activities: usize,
 }
 
 /// A path did not name exactly one element.
@@ -744,6 +890,7 @@ impl State {
                 self.hierarchy.insert_customer(Customer {
                     id: id.into(),
                     name,
+                    archived: false,
                 });
             }
 
@@ -752,6 +899,7 @@ impl State {
                     id: id.into(),
                     customer_id,
                     name,
+                    archived: false,
                 };
                 if !self.hierarchy.insert_project(project) {
                     return Err("project created under an unknown customer".into());
@@ -763,10 +911,30 @@ impl State {
                     id: id.into(),
                     project_id,
                     name,
+                    archived: false,
                 };
                 if !self.hierarchy.insert_activity(activity) {
                     return Err("activity created under an unknown project".into());
                 }
+            }
+
+            Event::CustomerArchived { customer_id } => {
+                self.set_archived(&Element::Customer(customer_id), true)?;
+            }
+            Event::ProjectArchived { project_id } => {
+                self.set_archived(&Element::Project(project_id), true)?;
+            }
+            Event::ActivityArchived { activity_id } => {
+                self.set_archived(&Element::Activity(activity_id), true)?;
+            }
+            Event::CustomerUnarchived { customer_id } => {
+                self.set_archived(&Element::Customer(customer_id), false)?;
+            }
+            Event::ProjectUnarchived { project_id } => {
+                self.set_archived(&Element::Project(project_id), false)?;
+            }
+            Event::ActivityUnarchived { activity_id } => {
+                self.set_archived(&Element::Activity(activity_id), false)?;
             }
 
             Event::CustomerRenamed { customer_id, name } => {
@@ -824,6 +992,16 @@ impl State {
         }
 
         Ok(())
+    }
+
+    /// Sets an element's own archived flag, or says why it cannot: the element is unknown.
+    ///
+    fn set_archived(&mut self, element: &Element, archived: bool) -> Result<(), String> {
+        if self.hierarchy.set_archived(element, archived) {
+            Ok(())
+        } else {
+            Err(format!("it targets an unknown {}", element.kind()))
+        }
     }
 
     /// Renames a known element, or says why it cannot: a rename of an unknown element is skipped.
@@ -1021,7 +1199,11 @@ mod tests {
     }
 
     fn paths(store: &Store) -> Vec<String> {
-        store.activities().into_iter().map(|(_, p)| p).collect()
+        store
+            .activities(Archived::Exclude)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect()
     }
 
     fn created(kind: Kind, path: &str) -> Created {
@@ -1044,7 +1226,7 @@ mod tests {
         let store = Store::open(&StoreRoot::specified(&nested)).unwrap();
 
         assert!(!nested.exists(), "read-only open must not touch the disk");
-        assert_eq!(store.activities(), []);
+        assert_eq!(store.activities(Archived::Include), []);
         assert_eq!(store.intervals(), []);
         assert!(store.session().is_none());
     }
@@ -1104,7 +1286,7 @@ mod tests {
                 created(Kind::Project, "globex/app")
             ]
         );
-        assert_eq!(store.activities(), []);
+        assert_eq!(store.activities(Archived::Include), []);
         assert_eq!(
             event_types(dir.path()),
             [
@@ -1373,6 +1555,309 @@ mod tests {
             };
             assert_eq!(matches.len(), 2, "{path}");
         }
+    }
+
+    // --- Archiving ------------------------------------------------------------------------------
+
+    fn element(store: &Store, path: &str, kind: Kind) -> Element {
+        store.resolve(path, kind, Archived::Include).unwrap()
+    }
+
+    /// Returns whether the element of `kind` at the full path `path` is listed as archived.
+    fn is_archived(store: &Store, path: &str, kind: Kind) -> bool {
+        store
+            .listing(kind, Archived::Include)
+            .into_iter()
+            .find(|l| l.path == path)
+            .expect("element is listed")
+            .archived
+    }
+
+    #[test]
+    fn archiving_a_customer_hides_its_activities_from_listing_and_partial_paths() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        store.create_activity("acme/app/qa").unwrap();
+        store.create_activity("globex/app/dev").unwrap();
+
+        let acme = element(&store, "acme", Kind::Customer);
+        let change = store.archive(&acme).unwrap();
+
+        assert_eq!(
+            change,
+            StatusChange {
+                changed: true,
+                activities: 2
+            }
+        );
+        assert_eq!(event_types(dir.path()).last().unwrap(), "CustomerArchived");
+        assert_eq!(paths(&store), ["globex/app/dev"]);
+        assert_eq!(
+            store
+                .activities(Archived::Include)
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect::<Vec<_>>(),
+            ["acme/app/qa", "acme/website/dev", "globex/app/dev"]
+        );
+        assert!(is_archived(&store, "acme/website/dev", Kind::Activity));
+
+        // `dev` is no longer ambiguous, and an archived path is not found by default.
+        let dev = store.resolve_activity("dev", Archived::Exclude).unwrap();
+        assert_eq!(store.activity_path(&dev), "globex/app/dev");
+        let err = store
+            .resolve_activity("website/dev", Archived::Exclude)
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref(),
+            Some(ResolveError::NotFound { suggestions, .. }) if suggestions.is_empty()
+        ));
+        assert!(
+            store
+                .resolve("acme", Kind::Customer, Archived::Exclude)
+                .is_err()
+        );
+
+        // Reopening reads the same state back.
+        let store = store_in(&dir);
+        assert_eq!(paths(&store), ["globex/app/dev"]);
+    }
+
+    #[test]
+    fn listing_leaves_out_archived_elements_unless_asked_and_says_which_are() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        store.create_activity("acme/app/qa").unwrap();
+        store.create_activity("Globex/web/dev").unwrap();
+        store
+            .archive(&element(&store, "app", Kind::Project))
+            .unwrap();
+
+        let listed = |store: &Store, kind, archived| -> Vec<(String, bool)> {
+            store
+                .listing(kind, archived)
+                .into_iter()
+                .map(|l| (l.path, l.archived))
+                .collect()
+        };
+
+        assert_eq!(
+            listed(&store, Kind::Project, Archived::Exclude),
+            [("acme/website".into(), false), ("Globex/web".into(), false)]
+        );
+        assert_eq!(
+            listed(&store, Kind::Activity, Archived::Include),
+            [
+                ("acme/app/qa".into(), true),
+                ("acme/website/dev".into(), false),
+                ("Globex/web/dev".into(), false)
+            ]
+        );
+        assert_eq!(
+            listed(&store, Kind::Customer, Archived::Include),
+            [("acme".into(), false), ("Globex".into(), false)]
+        );
+    }
+
+    #[test]
+    fn unarchiving_a_parent_restores_each_child_to_its_own_state() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        for path in ["acme/website/dev", "acme/website/qa", "acme/website/ops"] {
+            store.create_activity(path).unwrap();
+        }
+        let dev = element(&store, "dev", Kind::Activity);
+        let website = element(&store, "website", Kind::Project);
+
+        assert_eq!(store.archive(&dev).unwrap().activities, 1);
+        assert_eq!(store.archive(&website).unwrap().activities, 2);
+        assert_eq!(paths(&store), [] as [&str; 0]);
+
+        let change = store.unarchive(&website).unwrap();
+
+        assert_eq!(
+            change,
+            StatusChange {
+                changed: true,
+                activities: 2
+            }
+        );
+        assert_eq!(paths(&store), ["acme/website/ops", "acme/website/qa"]);
+        assert!(is_archived(&store, "acme/website/dev", Kind::Activity));
+
+        let store = store_in(&dir);
+        assert_eq!(paths(&store), ["acme/website/ops", "acme/website/qa"]);
+    }
+
+    #[test]
+    fn archiving_or_unarchiving_an_element_already_in_that_state_writes_no_event() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        let acme = element(&store, "acme", Kind::Customer);
+        let dev = element(&store, "dev", Kind::Activity);
+        let unchanged = StatusChange {
+            changed: false,
+            activities: 0,
+        };
+
+        assert_eq!(store.unarchive(&acme).unwrap(), unchanged);
+        store.archive(&acme).unwrap();
+        assert_eq!(store.archive(&acme).unwrap(), unchanged);
+
+        // Archived through its Local Customer, but not itself: archiving it sets its own flag.
+        assert_eq!(
+            store.archive(&dev).unwrap(),
+            StatusChange {
+                changed: true,
+                activities: 0
+            }
+        );
+        assert_eq!(store.archive(&dev).unwrap(), unchanged);
+
+        assert_eq!(
+            event_types(dir.path())[3..],
+            ["CustomerArchived", "ActivityArchived"]
+        );
+    }
+
+    #[test]
+    fn archiving_the_open_sessions_activity_or_an_ancestor_is_refused() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        store.create_activity("acme/website/qa").unwrap();
+        store.open_session(id_of(&store, "dev")).unwrap();
+        let written = event_types(dir.path()).len();
+
+        for (path, kind) in [
+            ("dev", Kind::Activity),
+            ("website", Kind::Project),
+            ("acme", Kind::Customer),
+        ] {
+            let err = store.archive(&element(&store, path, kind)).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("the open session is on acme/website/dev"),
+                "{path}: {err}"
+            );
+        }
+        assert_eq!(event_types(dir.path()).len(), written);
+
+        // A sibling is fine.
+        let qa = element(&store, "qa", Kind::Activity);
+        assert!(store.archive(&qa).unwrap().changed);
+    }
+
+    #[test]
+    fn no_new_time_lands_on_an_archived_activity() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        store.create_activity("acme/app/qa").unwrap();
+        let dev = id_of(&store, "dev");
+        let (now, at) = clock();
+
+        // Track some time first, so the Last Local Activity is `dev`.
+        store.open_session(dev.clone()).unwrap();
+        store.close_session().unwrap();
+        store
+            .archive(&element(&store, "website", Kind::Project))
+            .unwrap();
+        let written = event_types(dir.path()).len();
+
+        for result in [
+            store.open_session(dev.clone()).map(|_| ()),
+            store
+                .add_interval(dev.clone(), at(-7200), at(-3600))
+                .map(|_| ()),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "activity 'acme/website/dev' is archived: unarchive it to track time on it"
+            );
+        }
+        assert_eq!(event_types(dir.path()).len(), written);
+
+        // A Switch away from a Local Session onto it is refused too, leaving the session open.
+        let qa = id_of(&store, "qa");
+        store.open_session(qa.clone()).unwrap();
+        assert!(store.open_session(dev).is_err());
+        assert_eq!(store.session().unwrap().activity_id, qa);
+
+        // Time already on it stays.
+        assert_eq!(store.intervals().len(), 1);
+        assert!(store.intervals()[0].end <= now);
+    }
+
+    #[test]
+    fn nothing_is_created_beneath_an_archived_ancestor() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        store.create_activity("globex/app/dev").unwrap();
+        store
+            .archive(&element(&store, "acme", Kind::Customer))
+            .unwrap();
+        store
+            .archive(&element(&store, "app", Kind::Project))
+            .unwrap();
+        let written = event_types(dir.path()).len();
+
+        for (result, why) in [
+            (store.create_activity("acme/website/qa"), "customer 'acme'"),
+            (store.create_project("ACME/app"), "customer 'acme'"),
+            (
+                store.create_activity("globex/app/qa"),
+                "project 'globex/app'",
+            ),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("cannot create beneath archived {why}: unarchive it first")
+            );
+        }
+        assert_eq!(event_types(dir.path()).len(), written);
+
+        store.create_activity("globex/web/qa").unwrap();
+    }
+
+    #[test]
+    fn an_archived_name_stays_reserved_among_its_siblings() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        store
+            .archive(&element(&store, "dev", Kind::Activity))
+            .unwrap();
+        store
+            .archive(&element(&store, "acme", Kind::Customer))
+            .unwrap();
+
+        let err = store.create_customer("Acme").unwrap_err();
+        assert_eq!(err.to_string(), "customer 'acme' already exists");
+    }
+
+    #[test]
+    fn archiving_an_unknown_element_on_replay_is_skipped() {
+        let dir = tempdir().unwrap();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(line("x1", "ProjectArchived", r#"{"project_id":"nope"}"#));
+        lines.push(line("x2", "ActivityArchived", r#"{"activity_id":"a1"}"#));
+        lines.push(line("x3", "ActivityUnarchived", r#"{"activity_id":"a1"}"#));
+        lines.push(line("x4", "CustomerArchived", r#"{"customer_id":"c1"}"#));
+        seed(dir.path(), &lines);
+
+        let store = store_in(&dir);
+
+        // The rest applied: `dev` was unarchived itself, then archived through `acme`.
+        assert_eq!(paths(&store), [] as [&str; 0]);
+        assert_eq!(store.activities(Archived::Include).len(), 1);
+        assert!(is_archived(&store, "acme/website", Kind::Project));
     }
 
     // --- Renaming -------------------------------------------------------------------------------
@@ -1901,7 +2386,7 @@ mod tests {
         seed(dir.path(), &acme_website(&[("a1", "dev"), ("a2", "DEV")]));
         let mut store = store_in(&dir);
 
-        assert_eq!(store.activities().len(), 2);
+        assert_eq!(store.activities(Archived::Include).len(), 2);
         let err = store
             .resolve_activity("acme/website/dev", Archived::Exclude)
             .unwrap_err();
