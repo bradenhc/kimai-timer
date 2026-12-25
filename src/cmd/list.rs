@@ -1,45 +1,60 @@
 // Copyright (c) 2026 Braden Hitchcock - MIT License (see LICENSE file for details)
 
-//! Implements the `kt list` subcommand for displaying every Local Activity.
+//! Implements the `kt list` subcommand for displaying every Local Activity, Local Project or Local
+//! Customer.
 //!
-//! Prints one full Activity Path per line, sorted ignoring case. The Local Session's Local Activity
-//! is marked with `*` (green), and the Last Local Activity with `-`, giving a quick overview of
-//! where you are at a glance.
+//! Prints one path per line, sorted ignoring case: full Activity Paths by default, or
+//! `customer/project` and `customer` paths with `--by project` and `--by customer`. The element
+//! holding the Local Session's Local Activity is marked with `*` (green), and the one holding the
+//! Last Local Activity with `-`, giving a quick overview of where you are at a glance.
 
 use anyhow::Result;
 use clap::Parser;
 use colored::Colorize;
 
-use crate::store::Store;
+use super::By;
+use crate::store::{Kind, Store};
 
-/// Arguments for the `kt list` subcommand (none currently required).
+/// Arguments for the `kt list` subcommand.
 ///
 #[derive(Debug, Parser)]
-#[command(help_template = crate::HELP_TEMPLATE_OPT_ARG, styles = crate::STYLES)]
-pub(crate) struct CommandList {}
+#[command(help_template = crate::HELP_TEMPLATE_OPT, styles = crate::STYLES)]
+pub(crate) struct CommandList {
+    /// List Local Activities, Local Projects or Local Customers.
+    #[arg(long, value_enum, default_value_t)]
+    by: By,
+}
 
 impl CommandList {
-    /// Prints every Activity Path, marking the current one with `*` and the last one with `-`.
+    /// Prints every path at the chosen level, marking the current one with `*` and the last one
+    /// with `-`.
     ///
     /// Returns `Result` even though nothing here can fail, so that every command shares one
     /// signature and `main` can dispatch to them uniformly.
     ///
-    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn execute(self, store: &Store) -> Result<()> {
-        let activities = store.activities();
+        let level = Kind::from(self.by);
+        let paths = store.paths(level);
 
-        if activities.is_empty() {
-            println!("No activities yet: create one with `kt new customer/project/activity`");
+        if paths.is_empty() {
+            let plural = match level {
+                Kind::Customer => "customers",
+                Kind::Project => "projects",
+                Kind::Activity => "activities",
+            };
+            println!("No {plural} yet: create one with `kt new customer/project/activity`");
             return Ok(());
         }
 
-        let current = store.session().map(|s| &s.activity_id);
-        let last = store.last_activity();
+        let path_at = |id| store.activity_names(id).path(level);
+        let current = store.session().map(|s| path_at(&s.activity_id));
+        let last = store.last_activity().map(path_at);
 
-        for (id, path) in &activities {
-            if current == Some(id) {
+        for path in &paths {
+            if current.as_ref() == Some(path) {
                 println!("* {}", path.bold().green());
-            } else if last == Some(id) {
+            } else if last.as_ref() == Some(path) {
                 println!("- {}", path.bold());
             } else {
                 println!("  {path}");

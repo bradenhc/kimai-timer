@@ -32,7 +32,7 @@ use std::fmt::Write;
 
 use anyhow::{Error, Result, bail};
 use chrono::{DateTime, Local, Utc};
-use clap::Args;
+use clap::{Args, ValueEnum};
 
 use crate::store::{Archived, Element, Interval, Kind, OverlapError, Session, Store};
 
@@ -168,4 +168,29 @@ fn warn_overlaps(store: &Store, overlaps: &[Interval]) {
         "the session overlaps recorded time, which the report counts twice:{}",
         describe_periods(store, overlaps, None)
     );
+}
+
+/// The level `--by` groups output at, shared by `kt list` and `kt log`.
+///
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+enum By {
+    /// One line or row per Local Activity, named by its Activity Path.
+    #[default]
+    Activity,
+
+    /// One line or row per Local Project, named `customer/project`.
+    Project,
+
+    /// One line or row per Local Customer, named by its name.
+    Customer,
+}
+
+impl From<By> for Kind {
+    fn from(by: By) -> Self {
+        match by {
+            By::Activity => Kind::Activity,
+            By::Project => Kind::Project,
+            By::Customer => Kind::Customer,
+        }
+    }
 }

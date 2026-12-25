@@ -366,6 +366,113 @@ fn list_leaves_no_trace() {
     assert!(!nested.exists(), "reading must not create the store");
 }
 
+/// Seeds two Local Customers, three Local Projects and four Local Activities, with time on each
+/// Local Activity yesterday.
+fn seed_grouped(dir: &TempDir) {
+    for path in [
+        "globex/app/ops",
+        "Acme/website/qa",
+        "acme/website/dev",
+        "acme/Intranet/dev",
+    ] {
+        kt(dir, &["new", path]).success();
+    }
+    add(dir, "globex/app/ops", "09:00", "10:00");
+    add(dir, "acme/website/qa", "10:00", "10:30");
+    add(dir, "acme/website/dev", "11:00", "11:15");
+    add(dir, "acme/intranet/dev", "12:00", "12:45");
+}
+
+/// The first cell of each table row below the headers, and the row's last cell, ignoring the
+/// footer.
+fn table_rows(table: &str) -> Vec<(String, String)> {
+    table
+        .lines()
+        .map(str::split_whitespace)
+        .map(Iterator::collect::<Vec<_>>)
+        .filter(|cells| cells.len() > 1)
+        .skip(2)
+        .map(|cells| (cells[0].to_string(), cells[cells.len() - 1].to_string()))
+        .collect()
+}
+
+#[test]
+fn log_by_project_and_customer_shows_one_row_per_element_sorted_ignoring_case() {
+    let dir = tempdir().unwrap();
+    seed_grouped(&dir);
+
+    let by_project = stdout(&dir, &["log", "--days", "2", "--by", "project"]);
+    assert!(by_project.contains("PROJECT"), "{by_project}");
+    assert_eq!(
+        table_rows(&by_project),
+        [
+            ("Acme/Intranet".into(), "00:45".into()),
+            ("Acme/website".into(), "00:45".into()),
+            ("globex/app".into(), "01:00".into()),
+            ("TOTAL".into(), "02:30".into()),
+        ]
+    );
+
+    let by_customer = stdout(&dir, &["log", "--days", "2", "--by", "customer"]);
+    assert!(by_customer.contains("CUSTOMER"), "{by_customer}");
+    assert_eq!(
+        table_rows(&by_customer),
+        [
+            ("Acme".into(), "01:30".into()),
+            ("globex".into(), "01:00".into()),
+            ("TOTAL".into(), "02:30".into()),
+        ]
+    );
+
+    let by_activity = stdout(&dir, &["log", "--days", "2", "--by", "activity"]);
+    assert_eq!(by_activity, stdout(&dir, &["log", "--days", "2"]));
+}
+
+#[test]
+fn json_leaves_out_the_names_below_the_grouping_level() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    add(&dir, "acme/website/dev", "09:00", "10:00");
+
+    let keys = |by: &str| {
+        let json = stdout(&dir, &["log", "--days", "2", "--json", "--by", by]);
+        let record: serde_json::Value = serde_json::from_str(json.trim()).unwrap();
+        record
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        keys("activity"),
+        ["activity", "customer", "end", "project", "start"]
+    );
+    assert_eq!(keys("project"), ["customer", "end", "project", "start"]);
+    assert_eq!(keys("customer"), ["customer", "end", "start"]);
+
+    // Raw lines always lead with the full Activity Path.
+    let raw = stdout(&dir, &["log", "--days", "2", "--raw", "--by", "customer"]);
+    assert!(raw.starts_with("acme/website/dev "), "{raw}");
+}
+
+#[test]
+fn list_by_project_and_customer_prints_sorted_paths_marking_the_session() {
+    let dir = tempdir().unwrap();
+    seed_grouped(&dir);
+    kt(&dir, &["in", "acme/website/dev"]).success();
+
+    assert_eq!(
+        stdout(&dir, &["list", "--by", "project"]),
+        "  Acme/Intranet\n* Acme/website\n  globex/app\n"
+    );
+    assert_eq!(
+        stdout(&dir, &["list", "--by", "customer"]),
+        "* Acme\n  globex\n"
+    );
+}
+
 #[test]
 fn add_records_an_interval_from_start_and_end_flags_without_prompts() {
     let dir = tempdir().unwrap();

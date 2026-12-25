@@ -40,7 +40,7 @@ pub(crate) use event::{ActivityId, CustomerId, IntervalId, ProjectId, SessionId}
 use event::{Envelope, Event};
 pub(crate) use fs::StoreRoot;
 use hierarchy::{Activity, Customer, Hierarchy, Project};
-pub(crate) use hierarchy::{Element, Kind};
+pub(crate) use hierarchy::{ActivityNames, Element, Kind};
 pub(crate) use interval::{Interval, RoundingMode, TimeDuration};
 use name::{Name, SEPARATOR};
 pub(crate) use overlap::OverlapError;
@@ -200,6 +200,21 @@ impl Store {
     ///
     pub(crate) fn activity_path(&self, id: &ActivityId) -> String {
         self.state.hierarchy.activity_path(id)
+    }
+
+    /// Returns the names along a Local Activity's path, or placeholders when the Event Log does
+    /// not know it.
+    ///
+    pub(crate) fn activity_names(&self, id: &ActivityId) -> ActivityNames {
+        self.state.hierarchy.activity_names(id)
+    }
+
+    /// Returns the path of every element of one kind, sorted ignoring case.
+    ///
+    pub(crate) fn paths(&self, kind: Kind) -> Vec<String> {
+        let mut all = self.state.hierarchy.paths(kind);
+        all.sort_by_cached_key(|path| path.to_ascii_lowercase());
+        all
     }
 
     /// Returns the full path of an element, or a placeholder path when the Event Log does not
