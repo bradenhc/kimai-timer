@@ -2,18 +2,21 @@
 
 //! Defines the append-only event log that is the sole source of truth for the store.
 //!
-//! Everything the application knows - projects, the open session, completed intervals - is derived
-//! by folding the [`Event`] values read from this log. Nothing else on disk is authoritative.
+//! Everything the application knows - Local Customers, Local Projects and Local Activities, the
+//! open Local Session, Local Intervals - is derived by folding the [`Event`] values read from this
+//! log. Nothing else on disk is authoritative.
 //!
 //! Each line is an [`Envelope`] carrying a schema version, a unique event ID, and the moment the
 //! event was recorded. The ID is what makes a future push/pull sync idempotent (merging is "append
-//! the events I have not seen"), and it doubles as the identity of any interval the event creates.
+//! the events I have not seen"), and it doubles as the identity of anything the event creates.
 //! The recorded timestamp is deliberately separate from the domain timestamps inside the event:
 //! `kt add` for last Tuesday is recorded today but describes Tuesday.
 //!
 //! Reads are tolerant by design. A line from a newer schema version, or one naming an event this
 //! binary does not recognize, is skipped with a warning rather than failing the whole read, so an
-//! older `kt` can still report on a log a newer one has written. A truncated final line - the
+//! older `kt` can still report on a log a newer one has written. Lines from an older schema (the
+//! v1 Project-only model) are not migrated: they are skipped with one summary warning, so the user
+//! knows to start a fresh log. A truncated final line - the
 //! signature of a crash mid-append - is reported back to the caller so the next write can repair
 //! it. Malformed JSON anywhere other than the final line is real corruption and is fatal.
 
@@ -29,23 +32,24 @@ use uuid::Uuid;
 
 use crate::time_ext::DateTimeExt;
 
-use super::project::{ProjectId, ProjectName};
+use super::name::Name;
 
 /// The schema version written on every new line.
 ///
 /// Lines claiming a higher version are skipped on read, since this binary cannot know how to
-/// interpret them.
+/// interpret them. Lines claiming a lower one come from the Project-only model this binary no
+/// longer reads, and are skipped with a single summary warning.
 ///
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 /// The unique ID of a single event in the log.
 ///
-/// Also serves as the identity of whatever the event creates: an interval derived from a
-/// [`Event::SessionOpened`] / [`Event::SessionClosed`] pair inherits the ID of the event that opened
-/// it, and an interval added directly inherits the ID of its [`Event::IntervalCreated`]. That gives
-/// one ID space rather than two, and makes "which event produced this interval" always answerable.
+/// Also serves as the identity of whatever the event creates: a Local Customer, Local Project or
+/// Local Activity takes the ID of the Event that created it, and so does a Local Session or Local
+/// Interval. A Local Interval made by Punching Out keeps its `SessionOpened` ID. That gives one ID
+/// space rather than several, and makes "which event produced this" always answerable.
 ///
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct EventId(String);
 
 impl EventId {
@@ -59,6 +63,61 @@ impl EventId {
 impl core::fmt::Display for EventId {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{}", self.0)
+    }
+}
+
+/// Defines a typed ID for one kind of thing an Event creates, in the shared [`EventId`] space.
+///
+macro_rules! typed_id {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+        #[serde(transparent)]
+        pub(crate) struct $name(EventId);
+
+        impl From<EventId> for $name {
+            fn from(id: EventId) -> Self {
+                Self(id)
+            }
+        }
+
+        impl core::fmt::Display for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+    };
+}
+
+typed_id!(
+    /// The ID of a Local Customer: the ID of its `CustomerCreated` Event.
+    CustomerId
+);
+
+typed_id!(
+    /// The ID of a Local Project: the ID of its `ProjectCreated` Event.
+    ProjectId
+);
+
+typed_id!(
+    /// The ID of a Local Activity: the ID of its `ActivityCreated` Event.
+    ActivityId
+);
+
+typed_id!(
+    /// The ID of a Local Session: the ID of its `SessionOpened` Event.
+    SessionId
+);
+
+typed_id!(
+    /// The ID of a Local Interval: the ID of its `IntervalCreated` Event, or of the
+    /// `SessionOpened` Event of the Local Session it was Punched Out of.
+    IntervalId
+);
+
+impl From<SessionId> for IntervalId {
+    fn from(id: SessionId) -> Self {
+        Self(id.0)
     }
 }
 
@@ -92,47 +151,143 @@ impl Envelope {
 ///
 /// The vocabulary is deliberately orthogonal: opening and closing a session are separate events
 /// rather than a combined "switch", so that a switch is expressed by writing both in a single
-/// atomic append and no consumer has to understand a third way of saying the same thing.
+/// atomic append and no consumer has to understand a third way of saying the same thing. Creating
+/// a Local Activity along with its missing ancestors is likewise one append of several events.
 ///
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", content = "data")]
 pub(crate) enum Event {
-    /// A new project was created.
-    ProjectCreated {
-        /// Identity of the new project.
-        project_id: ProjectId,
-
-        /// Display name of the new project.
-        name: ProjectName,
+    /// A Local Customer was created.
+    CustomerCreated {
+        /// Its name.
+        name: Name,
     },
 
-    /// A session was opened on a project (punch in).
-    ///
-    /// Logs written before the rename name this `TimerStarted`; the alias keeps them readable.
-    #[serde(alias = "TimerStarted")]
-    SessionOpened {
-        /// The project being worked on.
+    /// A Local Project was created.
+    ProjectCreated {
+        /// The Local Customer it belongs to.
+        customer_id: CustomerId,
+
+        /// Its name.
+        name: Name,
+    },
+
+    /// A Local Activity was created.
+    ActivityCreated {
+        /// The Local Project it belongs to.
         project_id: ProjectId,
+
+        /// Its name.
+        name: Name,
+    },
+
+    /// A Local Customer was archived. Sets only its own flag.
+    CustomerArchived {
+        /// The Local Customer.
+        customer_id: CustomerId,
+    },
+
+    /// A Local Customer was unarchived. Clears only its own flag.
+    CustomerUnarchived {
+        /// The Local Customer.
+        customer_id: CustomerId,
+    },
+
+    /// A Local Project was archived. Sets only its own flag.
+    ProjectArchived {
+        /// The Local Project.
+        project_id: ProjectId,
+    },
+
+    /// A Local Project was unarchived. Clears only its own flag.
+    ProjectUnarchived {
+        /// The Local Project.
+        project_id: ProjectId,
+    },
+
+    /// A Local Activity was archived. Sets only its own flag.
+    ActivityArchived {
+        /// The Local Activity.
+        activity_id: ActivityId,
+    },
+
+    /// A Local Activity was unarchived. Clears only its own flag.
+    ActivityUnarchived {
+        /// The Local Activity.
+        activity_id: ActivityId,
+    },
+
+    /// A Local Customer was renamed.
+    CustomerRenamed {
+        /// The Local Customer renamed.
+        customer_id: CustomerId,
+
+        /// Its new name.
+        name: Name,
+    },
+
+    /// A Local Project was renamed.
+    ProjectRenamed {
+        /// The Local Project renamed.
+        project_id: ProjectId,
+
+        /// Its new name.
+        name: Name,
+    },
+
+    /// A Local Activity was renamed.
+    ActivityRenamed {
+        /// The Local Activity renamed.
+        activity_id: ActivityId,
+
+        /// Its new name.
+        name: Name,
+    },
+
+    /// A Local Session was opened on a Local Activity (Punch In).
+    SessionOpened {
+        /// The Local Activity being worked on.
+        activity_id: ActivityId,
 
         /// When work began.
         #[serde(with = "chrono::serde::ts_seconds")]
         at: DateTime<Utc>,
     },
 
-    /// Whichever session was open was closed (punch out).
-    ///
-    /// Logs written before the rename name this `TimerStopped`; the alias keeps them readable.
-    #[serde(alias = "TimerStopped")]
+    /// The Local Session was closed (Punch Out), turning it into a Local Interval.
     SessionClosed {
+        /// The Local Session closed.
+        session_id: SessionId,
+
         /// When work ended.
         #[serde(with = "chrono::serde::ts_seconds")]
         at: DateTime<Utc>,
     },
 
-    /// A completed interval was recorded directly, without opening a session.
+    /// The open Local Session was corrected. A full replacement: the later Amend in the log wins.
+    /// It never closes the Local Session.
+    SessionAmended {
+        /// The Local Session corrected.
+        session_id: SessionId,
+
+        /// The Local Activity being worked on.
+        activity_id: ActivityId,
+
+        /// When work began.
+        #[serde(with = "chrono::serde::ts_seconds")]
+        start: DateTime<Utc>,
+    },
+
+    /// The open Local Session was Deleted without making a Local Interval.
+    SessionDeleted {
+        /// The Local Session Deleted.
+        session_id: SessionId,
+    },
+
+    /// A Local Interval was recorded directly, without opening a Local Session.
     IntervalCreated {
-        /// The project the work belongs to.
-        project_id: ProjectId,
+        /// The Local Activity the work belongs to.
+        activity_id: ActivityId,
 
         /// When the work began.
         #[serde(with = "chrono::serde::ts_seconds")]
@@ -142,13 +297,46 @@ pub(crate) enum Event {
         #[serde(with = "chrono::serde::ts_seconds")]
         end: DateTime<Utc>,
     },
+
+    /// A Local Interval was corrected. A full replacement: the later Amend in the log wins.
+    IntervalAmended {
+        /// The Local Interval corrected.
+        interval_id: IntervalId,
+
+        /// The Local Activity the work belongs to.
+        activity_id: ActivityId,
+
+        /// When the work began.
+        #[serde(with = "chrono::serde::ts_seconds")]
+        start: DateTime<Utc>,
+
+        /// When the work ended.
+        #[serde(with = "chrono::serde::ts_seconds")]
+        end: DateTime<Utc>,
+    },
+
+    /// A Local Interval was deleted. Final: replay skips any later Event that targets it.
+    IntervalDeleted {
+        /// The Local Interval deleted.
+        interval_id: IntervalId,
+    },
+}
+
+/// An event read from the log, with the line it was read from.
+///
+pub(crate) struct Logged {
+    /// The 1-based line number in the log.
+    pub(crate) line: usize,
+
+    /// The event.
+    pub(crate) envelope: Envelope,
 }
 
 /// The recognized contents of the log, plus any repair the next write should perform.
 ///
 pub(crate) struct LogContents {
     /// Every event this binary understood, in the order it was written.
-    pub(crate) envelopes: Vec<Envelope>,
+    pub(crate) envelopes: Vec<Logged>,
 
     /// Byte offset to truncate to before the next append, set when the final line was torn.
     pub(crate) torn_tail_at: Option<u64>,
@@ -176,6 +364,7 @@ pub(crate) fn read_all(path: &Path) -> Result<LogContents> {
     let mut envelopes = Vec::new();
     let mut torn_tail_at = None;
     let mut offset: u64 = 0;
+    let mut older = 0usize;
 
     for (i, raw_line) in lines.iter().enumerate() {
         let line = raw_line.trim();
@@ -186,19 +375,24 @@ pub(crate) fn read_all(path: &Path) -> Result<LogContents> {
         }
 
         match serde_json::from_str::<WireIn>(line) {
+            Ok(wire) if wire.v < SCHEMA_VERSION => older += 1,
+
             Ok(wire) => {
                 if let Some(event) = decode(wire.v, wire.event, i + 1) {
-                    envelopes.push(Envelope {
-                        id: wire.id,
-                        ts: wire.ts,
-                        event,
+                    envelopes.push(Logged {
+                        line: i + 1,
+                        envelope: Envelope {
+                            id: wire.id,
+                            ts: wire.ts,
+                            event,
+                        },
                     });
                 }
             }
 
             // A truncated final line is what a crash mid-append leaves behind. Report the offset so
             // the next write can drop it. The same damage anywhere else means the file was
-            // corrupted rather than interrupted, and silently discarding history would be worse
+            // corrupted rather than interrupted, and silently dropping history would be worse
             // than refusing to run.
             Err(e) => {
                 if i == last_index {
@@ -216,6 +410,15 @@ pub(crate) fn read_all(path: &Path) -> Result<LogContents> {
         }
 
         offset += raw_line.len() as u64;
+    }
+
+    // One warning for the lot: a v1 log is thousands of lines, all skipped for the same reason.
+    if older > 0 {
+        warn!(
+            "skipped {older} event(s) from an older event log schema, which this version of kt no \
+             longer reads: move {} aside to start a fresh log",
+            path.display()
+        );
     }
 
     Ok(LogContents {

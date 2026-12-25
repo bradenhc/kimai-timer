@@ -8,8 +8,56 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Work has three levels, like Kimai: a customer has projects, and a project has
+  activities. Time is tracked against an activity, named by its full path,
+  `customer/project/activity`.
+- `kt log --by project` and `kt log --by customer` show one row per project or
+  per customer, with the same daily and grand totals as the default per-activity
+  view. `--json` leaves out the names below the chosen level.
+- `kt list --by project` and `kt list --by customer` list projects or customers.
+- `kt new acme/website/dev` creates the activity along with any missing customer
+  and project, printing one line for each thing it created.
+  `kt new --customer <name>` and `kt new --project <customer/project>` create
+  just that element.
+- `kt in` and `kt add` accept the end of an activity path, such as `website/dev`
+  or `dev`, when exactly one activity matches. An ambiguous path lists every
+  full path it matches, and an unknown one suggests similar full paths, or says
+  it is archived when only an archived activity matches.
+- `kt rename` renames an activity, or a project or customer with `--project` or
+  `--customer`, and prints its old and new full path. Recorded time follows the
+  new name. A new name that a sibling already has is refused, and renaming to
+  the current name changes nothing.
+- `kt archive` and `kt unarchive` archive and unarchive an activity, or a
+  project or customer with `--project` or `--customer`, together with everything
+  beneath it. Archived activities are left out of `kt list` and of partial
+  paths, and can't be punched in to or have time added. `kt list -a/--all` shows
+  them, tagged `(archived)`. Archived time stays in every report, and
+  unarchiving returns each child to its own state.
+- `kt amend` corrects the activity, start or end of an interval, or the activity
+  or start of the session you are punched in to, and prints it before and after.
+  `kt delete` deletes an interval or the open session after asking (`-y/--yes`
+  skips the question). Both choose the period from a picker listing the open
+  session, then today's intervals newest first (`-w`, `-p` or `-d N` widen it as
+  in `kt log`), or with `--at <YYYY-MM-DDTHH:MM|HH:MM|now|last>`. `kt amend`
+  with no field flags asks for each field, starting from its current value. Like
+  `kt add`, `kt amend` refuses the future unless passed `-f/--future`.
+
 ### Changed
 
+- Names must start with an ASCII letter, contain only ASCII letters, digits,
+  `-`, `_` and `.`, and be 2 to 150 characters long. They are compared ignoring
+  case and must be unique among their siblings.
+- `kt in`, `kt add`, `kt list` and `kt log` use full activity paths instead of
+  project names. `kt list` and `kt log` sort them ignoring case, and `kt log`
+  shows paths that differ only in case on one row.
+- `kt log --json` records carry `customer`, `project` and `activity` names
+  instead of IDs.
+- `kt` writes a new version of the event log. Time on an activity the log does
+  not know is still reported, under `<unknown>/<unknown>/<unknown>`.
+- `kt add` takes `--start-date`, `--start-time`, `--end-date` and `--end-time`.
+  Without an activity path, `kt add` asks you to pick an activity.
 - `kt add` reports the exact duration of the interval it added, instead of
   rounding it. Rounding now happens only in `kt log`.
 - `kt add` refuses an interval that overlaps another interval, of any project,
@@ -30,6 +78,14 @@ and this project adheres to
   fall at least partly within them.
 - `kt log --days` rejects values below 1 or above 36525 (a century) with a clear
   error instead of crashing.
+
+### Removed
+
+- Event logs written by 0.5.0 and earlier, which recorded flat projects, are no
+  longer read or migrated. `kt` skips their events with one warning: move
+  `events.jsonl` aside to start a fresh log.
+- The `--stop-date` and `--stop-time` flags of `kt add` are gone: use
+  `--end-date` and `--end-time`.
 
 ## [0.5.0] - 2026-09-03
 

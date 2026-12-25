@@ -6,9 +6,9 @@
 //! not an interval but an open session, which the store exposes separately, so that no consumer can
 //! mistake a running session for finished work.
 //!
-//! Intervals reference their project by ID rather than by name. Resolving that reference is an
-//! in-memory lookup against the projection, and it is allowed to fail: an interval whose project is
-//! unknown is still valid time that should be displayed, just without a name.
+//! Intervals reference their Local Activity by ID rather than by name (ADR 0004). Resolving that
+//! reference is an in-memory lookup against the projection, and it is allowed to fail: an interval
+//! whose Local Activity is unknown is still valid time, reported under a placeholder path.
 //!
 //! [`TimeDuration`] wraps an accumulated duration together with the [`RoundingMode`] used to
 //! present it, so that rounding is applied at display time and never to the stored timestamps.
@@ -17,18 +17,17 @@ use core::fmt::Display;
 
 use chrono::{DateTime, Duration, Utc};
 
-use super::event::EventId;
-use super::project::ProjectId;
+use super::event::{ActivityId, IntervalId};
 
-/// An atomic unit of time spent on a project, with a definite start and end.
+/// A Local Interval: a period of work on one Local Activity, with a definite start and end.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Interval {
     /// The ID of the event that created this interval.
-    pub(crate) id: EventId,
+    pub(crate) id: IntervalId,
 
-    /// The project the work belongs to.
-    pub(crate) project_id: ProjectId,
+    /// The Local Activity the work belongs to.
+    pub(crate) activity_id: ActivityId,
 
     /// The start timestamp for the interval.
     pub(crate) start: DateTime<Utc>,
@@ -100,7 +99,7 @@ impl Display for TimeDuration {
 
 /// Controls how an aggregated duration is snapped upward for reporting.
 ///
-/// Rounding is applied after all intervals for a project on a given day have been summed, so
+/// Rounding is applied after all intervals for a Local Activity on a given day have been summed, so
 /// the stored timestamps are never affected. Configuration of the mode is deferred to a later
 /// change; callers that want the default should use `RoundingMode::default()`.
 ///

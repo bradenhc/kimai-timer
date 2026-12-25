@@ -1,47 +1,78 @@
 // Copyright (c) 2026 Braden Hitchcock - MIT License (see LICENSE file for details)
 
-//! Implements the `kt list` subcommand for displaying all known projects.
+//! Implements the `kt list` subcommand for displaying every Local Activity, Local Project or Local
+//! Customer.
 //!
-//! The project currently being worked is marked with `*` (green), and the project the last session
-//! closed on is marked with `-`, giving a quick visual overview of session state at a glance.
+//! Prints one path per line, sorted ignoring case: full Activity Paths by default, or
+//! `customer/project` and `customer` paths with `--by project` and `--by customer`. The element
+//! holding the Local Session's Local Activity is marked with `*` (green), and the one holding the
+//! Last Local Activity with `-`, giving a quick overview of where you are at a glance. Archived
+//! elements are left out unless `-a/--all` is given, which lists them tagged `(archived)`.
 
 use anyhow::Result;
 use clap::Parser;
 use colored::Colorize;
 
-use crate::store::Store;
+use super::By;
+use crate::store::{Archived, Kind, Store};
 
-/// Arguments for the `kt list` subcommand (none currently required).
+/// Arguments for the `kt list` subcommand.
 ///
 #[derive(Debug, Parser)]
-#[command(help_template = crate::HELP_TEMPLATE_OPT_ARG, styles = crate::STYLES)]
-pub(crate) struct CommandList {}
+#[command(help_template = crate::HELP_TEMPLATE_OPT, styles = crate::STYLES)]
+pub(crate) struct CommandList {
+    /// List Local Activities, Local Projects or Local Customers.
+    #[arg(long, value_enum, default_value_t)]
+    by: By,
+
+    /// Also list archived elements, tagged `(archived)`.
+    #[arg(short, long)]
+    all: bool,
+}
 
 impl CommandList {
-    /// Prints all projects, marking the current one with `*` and the last one with `-`.
+    /// Prints every path at the chosen level, marking the current one with `*` and the last one
+    /// with `-`.
     ///
     /// Returns `Result` even though nothing here can fail, so that every command shares one
     /// signature and `main` can dispatch to them uniformly.
     ///
-    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn execute(self, store: &Store) -> Result<()> {
-        if store.projects().is_empty() {
-            println!("Project set is empty");
+        let level = Kind::from(self.by);
+        let archived = if self.all {
+            Archived::Include
+        } else {
+            Archived::Exclude
+        };
+        let listed = store.listing(level, archived);
+
+        if listed.is_empty() {
+            let plural = match level {
+                Kind::Customer => "customers",
+                Kind::Project => "projects",
+                Kind::Activity => "activities",
+            };
+            println!("No {plural} yet: create one with `kt new customer/project/activity`");
             return Ok(());
         }
 
-        let current = store.session().map(|s| s.project_id.clone());
-        let last = store.last_project().map(|p| p.id.clone());
+        // Paths are compared ignoring case, as names are, so every element whose path collided
+        // in a merged log is marked alike.
+        let path_at = |id| store.activity_names(id).path(level).to_ascii_lowercase();
+        let current = store.session().map(|s| path_at(&s.activity_id));
+        let last = store.last_activity().map(path_at);
 
-        for project in store.projects().list() {
-            let name = project.name.as_str();
-
-            if current.as_ref() == Some(&project.id) {
-                println!("* {}", name.bold().green());
-            } else if last.as_ref() == Some(&project.id) {
-                println!("- {}", name.bold());
+        for l in &listed {
+            let tag = if l.archived { " (archived)" } else { "" };
+            let path = &l.path;
+            let key = Some(path.to_ascii_lowercase());
+            if current == key {
+                println!("* {}{tag}", path.bold().green());
+            } else if last == key {
+                println!("- {}{tag}", path.bold());
             } else {
-                println!("  {name}");
+                println!("  {path}{tag}");
             }
         }
 

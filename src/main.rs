@@ -2,10 +2,10 @@
 
 //! Kimai Timer (kt) - Seriously Simple Time Tracker
 //!
-//! The `kt` application tracks how much time you spend on projects. You can "punch in" to a
-//! project using `kt in` and "punch out" of a project using `kt out`. Kimai Timer records every
-//! change in an append-only event log and uses it to report on how much time was spent on each
-//! project.
+//! The `kt` application tracks how much time you spend on your work, organized as Local Customers,
+//! Local Projects and Local Activities. You "punch in" to a Local Activity using `kt in` and "punch
+//! out" using `kt out`. Kimai Timer records every change in an append-only event log and uses it to
+//! report on how much time was spent on each Local Activity.
 //!
 //! See the repo README for more details.
 
@@ -72,7 +72,7 @@ const TERM_WIDTH: usize = 80;
 
 /// kt - Seriously Simple Time Tracker
 ///
-/// Punch in and out of projects to track time you spend on them.
+/// Punch in and out of activities (customer/project/activity) to track time you spend on them.
 ///
 #[derive(Debug, Parser)]
 #[clap(
@@ -96,33 +96,48 @@ pub(crate) struct CliConfig {
 ///
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Add a new time interval for a project
+    /// Add a new time interval for an activity
     #[clap(visible_alias = "a")]
     Add(cmd::CommandAdd),
 
-    /// Lists the current set of projects.
+    /// Correct an interval or the open session
+    Amend(cmd::CommandAmend),
+
+    /// Archive an activity, project or customer going forward
+    Archive(cmd::CommandArchive),
+
+    /// Delete an interval or the open session
+    Delete(cmd::CommandDelete),
+
+    /// List every activity by its full path
     #[clap(visible_alias = "ls")]
     List(cmd::CommandList),
 
-    /// Displays a table of project durations by day.
+    /// Display a table of activity durations by day
     #[clap(visible_alias = "l")]
     Log(cmd::CommandLog),
 
-    /// Punch in to a project (start)
+    /// Punch in to an activity (start)
     #[clap(visible_alias = "i")]
     In(cmd::CommandIn),
 
-    /// Create a new project
+    /// Create an activity, project or customer
     #[clap(visible_alias = "n")]
     New(cmd::CommandNew),
 
-    /// Punch out of the current project (stop)
+    /// Punch out of the current activity (stop)
     #[clap(visible_alias = "o")]
     Out(cmd::CommandOut),
 
-    /// Switch between current and last project
+    /// Rename an activity, project or customer
+    Rename(cmd::CommandRename),
+
+    /// Switch between the current and last activity
     #[clap(visible_alias = "s")]
     Switch(cmd::CommandSwitch),
+
+    /// Show an archived activity, project or customer again
+    Unarchive(cmd::CommandUnarchive),
 }
 
 /// Entry point: runs the application and maps any error to a non-zero exit code.
@@ -153,11 +168,16 @@ fn run_main() -> Result<()> {
     // Commands that only read borrow the store immutably; the rest need to append to the log.
     match config.command {
         Command::Add(cmd) => cmd.execute(&mut store),
+        Command::Amend(cmd) => cmd.execute(&mut store),
+        Command::Archive(cmd) => cmd.execute(&mut store),
+        Command::Delete(cmd) => cmd.execute(&mut store),
         Command::List(cmd) => cmd.execute(&store),
         Command::Log(cmd) => cmd.execute(&store),
         Command::In(cmd) => cmd.execute(&mut store),
         Command::New(cmd) => cmd.execute(&mut store),
         Command::Out(cmd) => cmd.execute(&mut store),
+        Command::Rename(cmd) => cmd.execute(&mut store),
         Command::Switch(cmd) => cmd.execute(&mut store),
+        Command::Unarchive(cmd) => cmd.execute(&mut store),
     }
 }
