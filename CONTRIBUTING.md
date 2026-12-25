@@ -7,14 +7,16 @@ land, and how releases go out.
 ## Setup
 
 Install [mise](https://mise.jdx.dev), then run `mise install` in the repo to get
-the pinned Rust toolchain and `dprint`. Every task lives in `mise.toml`
-(`mise tasks` lists them):
+the pinned Rust toolchain, `dprint`, and the `uv` and `ruff` that the Python
+release script needs. Every task lives in `mise.toml` (`mise tasks` lists them):
 
 - `cargo check` for a fast compile check while iterating
-- `mise run fmt` formats Rust, Markdown, and TOML
-- `mise run test` runs unit and integration tests
+- `mise run fmt` formats Rust, Markdown, TOML, and Python
+- `mise run test` runs unit and integration tests, and the release script's
+  tests
 - `mise run ci` runs every check CI runs: formatting, clippy with `-D warnings`,
-  tests, and a build
+  `ruff`, tests, and a build. PRs also run `mise run release:check` (see
+  [Releases](#releases))
 
 ## Before You Change Anything
 
@@ -36,6 +38,8 @@ that supersedes it.
 - `src/store.rs` and `src/store/` own everything persisted: the Event Log and
   the state derived from it.
 - `tests/` holds integration tests that run the `kt` binary.
+- `scripts/release.py` automates releases. Its tests sit next to it and run it
+  against a temporary repository.
 
 ## Code Style
 
@@ -55,7 +59,7 @@ that supersedes it.
 3. Add an entry to `CHANGELOG.md` if users will notice the change (see
    [Changelog](#changelog)).
 4. Run `mise run fmt`, then `mise run ci`. It must pass; CI runs the same task
-   on every PR.
+   on every PR, plus `mise run release:check`.
 5. Commit following [Commit Messages](#commit-messages) and open a PR against
    `main`. Title it like a commit subject: a short Conventional Commit line,
    ideally 50 characters or fewer. Fill in the PR template.
@@ -91,6 +95,8 @@ issue's labels tell you how to write the commit that resolves it.
 - `report`: Building the Report: time per Local Activity per Day, rounding, and
   totals (`src/report.rs`)
 - `sync`: Synchronization with the Kimai server
+- `release`: Release process: versioning, publishing, and release artifacts
+  (`scripts/release.py`)
 
 If a change spans more than one scope, omit the scope (e.g.
 `refactor: use chrono`). Mention the specific subcommand in the description when
@@ -114,26 +120,52 @@ Pick the section from the commit type:
 
 ## Releases
 
-`version` in `Cargo.toml` on `main` is always the last released version. It
-changes only in a release PR, so several changes can collect on `main` before
+`version` in `Cargo.toml` on `main` is always the last released version, and
+only a release PR may change it. Several changes can collect on `main` before
 they ship. Between releases, `[Unreleased]` in `CHANGELOG.md` lists what `main`
 has beyond the published version.
 
 To release:
 
-1. Choose the version from `[Unreleased]` (or
-   `git log <last tag>..HEAD --oneline`). While below 1.0, anything under Added,
-   Changed, or Removed bumps the minor version (`0.5.0` to `0.6.0`); only Fixed
-   entries bump the patch version (`0.5.0` to `0.5.1`).
-2. On a branch, set `version` in `Cargo.toml` and run `cargo check` to update
-   `Cargo.lock`. In `CHANGELOG.md`, rename `[Unreleased]` to
-   `[X.Y.Z] - YYYY-MM-DD`, add a fresh empty `[Unreleased]` above it, and update
-   the compare links at the bottom.
-3. Open a PR titled `build: release X.Y.Z` and merge it once CI passes.
-4. Tag the merge commit and push the tag:
-   `git tag vX.Y.Z && git push origin vX.Y.Z` (tags have a `v` prefix; the
-   version in `Cargo.toml` and `CHANGELOG.md` does not).
-5. From that commit, run `cargo publish --locked`.
+1. Choose the version from `[Unreleased]`. While below 1.0, anything under
+   Added, Changed, or Removed bumps the minor version (`0.5.0` to `0.6.0`); only
+   Fixed entries bump the patch version (`0.5.0` to `0.5.1`).
+2. On an up-to-date `main`, with `gh` installed and logged in, run
+   `mise run release <major|minor|patch|X.Y.Z>`. It creates the branch
+   `release/vX.Y.Z`, sets the version, dates the changelog section, runs
+   `mise run ci`, and opens a PR titled `chore(release): vX.Y.Z`. Add
+   `--dry-run` to see the changes without making them. If it stops partway, it
+   prints the commands to continue or discard the release.
+3. Review the PR and merge it, keeping its title as the commit subject. Merging
+   is the only approval: the CD workflow runs CI on the merged commit, publishes
+   it to crates.io, then creates the `vX.Y.Z` tag and the GitHub release, with
+   the changelog section as its notes.
+
+If changes land on `main` while a release PR is open, they become part of the
+release. Update the branch and move their entries from `[Unreleased]` to the
+version's section.
+
+### Release Check
+
+`mise run release:check` runs on every PR. An ordinary branch must leave the
+version alone. A `release/vX.Y.Z` branch must have matching versions, an unused
+version number, a complete changelog, and a crate that packages cleanly. Each
+failure says how to fix it.
+
+### When Publishing Fails
+
+Re-run the failed CD jobs. `mise run release:publish` skips whatever is already
+done, so it is safe to repeat.
+
+If CD itself is broken, publish from your machine with your own `cargo login`
+and `gh auth login`. With the release commit checked out as `HEAD` of a clean
+`main`, run `mise run ci`, then `mise run release:publish`, which asks before it
+publishes.
+
+CD needs no stored crates.io token. It relies on a GitHub environment named
+`release`, limited to `main`, and on a trusted publisher for `kimai-timer` on
+crates.io that names this repository, the workflow `cd.yml`, and that
+environment.
 
 ## Issues
 
