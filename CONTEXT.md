@@ -67,6 +67,13 @@ of work recording both a Server Project and a Server Activity. One with no end
 is running.\
 _Avoid_: Timesheet, time entry
 
+**Server User**:\
+The Kimai account that owns Server Timesheets, with its own time zone, first
+weekday and access to Server Customers, Server Projects and Server Activities.
+Nothing local depends on it: the Event Log names no user, and a Day never takes
+the Server User's time zone.\
+_Avoid_: User, account
+
 **Overlap**:\
 Two periods of work that share some length of time. One ending exactly when the
 next starts is not an Overlap. The open Local Session counts as running until
@@ -136,8 +143,9 @@ same totals.\
 _Avoid_: Log
 
 **Day**:\
-A calendar day in the user's local time zone. Work that crosses midnight counts
-toward each Day only for the part that falls within it.
+A calendar day in the user's local time zone: the system's, at the time the
+Report is made. Work that crosses midnight counts toward each Day only for the
+part that falls within it.
 
 **Rounding Mode**:\
 The rule for rounding a Local Activity's total time on a Day up to a fixed step
