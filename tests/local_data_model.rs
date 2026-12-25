@@ -681,6 +681,19 @@ fn rename_refuses_a_sibling_collision_but_allows_a_case_change() {
 }
 
 #[test]
+fn rename_to_the_same_name_succeeds_without_writing_anything() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    let before = log_lines(&dir);
+
+    assert_eq!(
+        stdout(&dir, &["rename", "dev", "dev"]),
+        "activity acme/website/dev is already named dev\n"
+    );
+    assert_eq!(log_lines(&dir), before);
+}
+
+#[test]
 fn rename_refuses_a_path_as_the_new_name() {
     let dir = tempdir().unwrap();
     kt(&dir, &["new", "acme/website/dev"]).success();

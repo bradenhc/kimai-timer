@@ -4,8 +4,8 @@
 //!
 //! A bare target is a Local Activity; `--project` and `--customer` switch the kind. Any full or
 //! Partial Path works, archived elements included. The element keeps its ID, so its past time
-//! follows the new name. The store refuses a new name that is not a single segment or that a
-//! sibling already has.
+//! follows the new name. Renaming to exactly the current name changes nothing and still succeeds.
+//! The store refuses a new name that is not a single segment or that a sibling already has.
 
 use anyhow::{Result, bail};
 use clap::Parser;
@@ -36,7 +36,7 @@ pub(crate) struct CommandRename {
 }
 
 impl CommandRename {
-    /// Renames the target and prints its old and new full path.
+    /// Renames the target and prints its old and new full path, or that it already has the name.
     ///
     pub(crate) fn execute(self, store: &mut Store) -> Result<()> {
         let (path, name) = match self.args.as_slice() {
@@ -50,7 +50,10 @@ impl CommandRename {
             .resolve(path, store, Archived::Include, "rename")?;
 
         let old = store.path(&element);
-        store.rename(&element, name)?;
+        if !store.rename(&element, name)? {
+            println!("{} {old} is already named {name}", element.kind());
+            return Ok(());
+        }
         let new = store.path(&element);
 
         println!("Renamed {} {} -> {}", element.kind(), old, new.green());

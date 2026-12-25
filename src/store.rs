@@ -125,12 +125,21 @@ impl Store {
     /// sibling already has it, ignoring case and archived siblings included, so a rename never
     /// merges two elements; changing only the case of the element's own name is allowed.
     ///
-    pub(crate) fn rename(&mut self, element: &Element, name: &str) -> Result<()> {
+    /// Returns whether the name changed: renaming an element to exactly the name it has writes no
+    /// Event.
+    ///
+    pub(crate) fn rename(&mut self, element: &Element, name: &str) -> Result<bool> {
         let name = Name::new(name)?;
 
         let h = &self.state.hierarchy;
-        if h.names(element).is_none() {
+        let Some(names) = h.names(element) else {
             bail!("cannot rename an unknown {}", element.kind());
+        };
+        if names
+            .last()
+            .is_some_and(|own| own.as_str() == name.as_str())
+        {
+            return Ok(false);
         }
         if let Some(sibling) = h.siblings_named(element, name.as_str()).first() {
             bail!(
@@ -147,7 +156,8 @@ impl Store {
             Element::Activity(activity_id) => Event::ActivityRenamed { activity_id, name },
         };
 
-        self.commit(vec![event])
+        self.commit(vec![event])?;
+        Ok(true)
     }
 
     /// Resolves a full or Partial Path to the one element of `kind` it names.
@@ -157,8 +167,8 @@ impl Store {
     /// or fuzzy matching. `archived` says whether archived elements may match.
     ///
     /// Fails with a [`ResolveError`]: not found (naming the archived elements it would match
-    /// otherwise, or else with similar full paths of `kind` as suggestions), or ambiguous (listing the full path of every match), which includes names
-    /// that collided in a merged log.
+    /// otherwise, or else with similar full paths of `kind` as suggestions), or ambiguous (listing
+    /// the full path of every match), which includes names that collided in a merged log.
     ///
     pub(crate) fn resolve(&self, path: &str, kind: Kind, archived: Archived) -> Result<Element> {
         let h = &self.state.hierarchy;

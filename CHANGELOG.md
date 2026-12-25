@@ -27,7 +27,8 @@ and this project adheres to
   it is archived when only an archived activity matches.
 - `kt rename` renames an activity, or a project or customer with `--project` or
   `--customer`, and prints its old and new full path. Recorded time follows the
-  new name. A new name that a sibling already has is refused.
+  new name. A new name that a sibling already has is refused, and renaming to
+  the current name changes nothing.
 - `kt archive` and `kt unarchive` archive and unarchive an activity, or a
   project or customer with `--project` or `--customer`, together with everything
   beneath it. Archived activities are left out of `kt list` and of partial
