@@ -1,6 +1,8 @@
 [tools]
 dprint = "0.62.0"
+ruff = "0.17.8"
 rust = { version = "1.99.0", components = "clippy,rustfmt,rust-analyzer" }
+uv = "0.14.0"
 
 [tasks.build]
 description = "Build the debug binary"
@@ -12,16 +14,34 @@ run = [
   "cargo fmt --check",
   "dprint check",
   "cargo clippy --all-targets -- -D warnings",
+  "ruff check scripts",
+  "ruff format --check scripts",
 ]
 
 [tasks.fmt]
-description = "Format Rust, Markdown, and TOML sources"
-run = ["cargo fmt", "dprint fmt"]
+description = "Format Rust, Markdown, TOML, and Python sources"
+run = ["cargo fmt", "dprint fmt", "ruff format scripts"]
 
 [tasks.test]
 description = "Run unit and integration tests"
-run = "cargo test"
+run = [
+  "cargo test",
+  "uv run --no-project --python '>=3.12' --with-requirements scripts/release.py --with pytest==9.2.0 --with pytest-xdist==3.9.0 pytest -q -n auto scripts",
+]
 
 [tasks.ci]
 description = "Run every check performed in CI"
 depends = ["check", "test", "build"]
+
+[tasks.release]
+description = "Open a release PR: mise run release <major|minor|patch|X.Y.Z> [--dry-run]"
+run = "uv run scripts/release.py release"
+
+[tasks."release:check"]
+description = "Check that the current branch follows the release rules"
+run = "uv run scripts/release.py check"
+
+[tasks."release:publish"]
+description = "Publish the release commit at HEAD (CD runs this)"
+raw = true
+run = "uv run scripts/release.py publish"

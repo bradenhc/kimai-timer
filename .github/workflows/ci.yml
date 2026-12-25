@@ -4,12 +4,21 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   ci:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The release check compares against `main` and looks at tags.
+          fetch-depth: 0
       - uses: jdx/mise-action@v2
       - uses: Swatinem/rust-cache@v2
       - run: mise run ci
+      - run: mise run release:check
+        if: github.event_name == 'pull_request'

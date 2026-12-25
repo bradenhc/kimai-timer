@@ -3,6 +3,7 @@ name = "kimai-timer"
 version = "0.5.0"
 categories = ["command-line-utilities"]
 edition = "2024"
+include = ["/src/**", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 keywords = ["kimai", "productivity"]
 license = "MIT"
 repository = "https://github.com/bradenhc/kimai-timer"
