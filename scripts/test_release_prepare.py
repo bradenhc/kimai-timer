@@ -196,6 +196,36 @@ def test_printed_commands_continue_or_discard(project):
     assert project.calls[-1][:3] == ["gh", "pr", "create"]
 
 
+def test_continuing_includes_a_fix_to_another_file(project):
+    project.write("main.rs", "broken")
+    project.commit("feat: main", push=True)
+    project.fail("mise run ci")
+    stderr = project.run("release", "minor").stderr
+    project.write("main.rs", "fixed")
+    project.fail()
+    shell(project, stderr.split("To discard")[0])
+    assert project.git("show", "origin/release/v0.6.0:main.rs") == "fixed"
+    assert project.git("status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize(("hook", "step"), [("pre-commit", "git commit"), ("pre-push", "git push")])
+def test_failed_commit_or_push_publishes_nothing_and_can_continue(project, hook, step):
+    remote = project.remote_refs()
+    path = project.path / ".git" / "hooks" / hook
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 1\n")
+    path.chmod(0o755)
+    result = project.run("release", "minor")
+    assert result.returncode == 1
+    assert project.remote_refs() == remote
+    commands, discard = result.stderr.split("To discard")
+    assert commands.split("fixed:")[1].strip().startswith(step)
+    assert "git push" not in discard
+    path.unlink()
+    shell(project, commands)
+    assert f"refs/heads/{BRANCH}" in project.remote_refs()
+
+
 def test_failed_pr_only_leaves_the_pr_to_create(project):
     project.fail("gh pr create")
     stderr = project.run("release", "minor").stderr

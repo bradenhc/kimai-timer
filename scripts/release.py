@@ -64,6 +64,10 @@ class Version:
     def __str__(self) -> str:
         return f"{self.major}.{self.minor}.{self.patch}"
 
+    @property
+    def tag(self) -> str:
+        return f"v{self}"
+
 
 def target_version(current: Version, request: str) -> Version:
     """The version that `request`, a bump level or an exact version, asks for."""
@@ -219,16 +223,25 @@ class Changelog:
                 f"CHANGELOG.md has no entries for {version}. Add a '## [{version}] - YYYY-MM-DD'"
                 " section that lists what changed."
             )
+        definitions = {
+            label: range(*reference["map"]) for label, reference in self.references.items()
+        }
         end = section.end
         if section == self.sections[-1]:
             # The file's link list follows its last section.
-            links = {
-                line for reference in self.references.values() for line in range(*reference["map"])
-            }
-            while end - 1 in links or not self.lines[end - 1].strip():
+            while not self.lines[end - 1].strip() or any(
+                end - 1 in lines for lines in definitions.values()
+            ):
                 end -= 1
         body = "\n".join(self.lines[section.start + 1 : end]).strip("\n")
-        return unwrap(body) + "\n"
+        # Bring along the definitions of links that the notes use but the section doesn't define.
+        used = {normalizeReference(label) for label in re.findall(r"\[([^\[\]]+)\]", body)}
+        links = [
+            "\n".join(self.lines[lines.start : lines.stop])
+            for label, lines in definitions.items()
+            if label in used and not section.start < lines.start < end
+        ]
+        return unwrap(body) + "\n" + ("\n" + "\n".join(links) + "\n" if links else "")
 
 
 def capture(*command: str) -> subprocess.CompletedProcess:
@@ -314,7 +327,7 @@ def prepare(request: str, *, dry_run: bool) -> None:
     """Prepare a release branch from `main` and open its PR."""
     manifest = Manifest.read()
     version = target_version(manifest.version, request)
-    tag = f"v{version}"
+    tag = version.tag
     branch = f"release/{tag}"
     title = f"chore(release): {tag}"
 
@@ -356,7 +369,8 @@ def prepare(request: str, *, dry_run: bool) -> None:
         )
     steps = [
         ["mise", "run", "ci"],
-        ["git", "add", "Cargo.toml", "Cargo.lock", "CHANGELOG.md"],
+        # The tree was clean, so this adds the release's edits and any fix made to get CI passing.
+        ["git", "add", "--update"],
         ["git", "commit", "-m", title],
         ["git", "push", "--set-upstream", "origin", branch],
         ["gh", "pr", "create", "--base", "main", "--head", branch]
@@ -371,34 +385,39 @@ def prepare(request: str, *, dry_run: bool) -> None:
             )
             print("\n".join(diff))
         print("\nand then run:")
-        print("\n".join(f"  {shlex.join(step)}" for step in steps))
+        print(listing(steps))
         return
 
     git("switch", "--create", branch)
-    for name, (_, new) in edits.items():
-        Path(name).write_text(new, encoding="utf-8")
+    try:
+        for name, (_, new) in edits.items():
+            Path(name).write_text(new, encoding="utf-8")
+    except OSError as error:
+        # Continuing by hand would mean redoing the edits, so only offer to start over.
+        raise ReleaseError(f"{error}{recovery(branch, [], pushed=False)}") from error
     for number, step in enumerate(steps):
         try:
             run(*step)
         except (ReleaseError, KeyboardInterrupt) as error:
             pushed = any(done[:2] == ["git", "push"] for done in steps[:number])
             message = str(error) or "Interrupted."
-            raise ReleaseError(message + recovery(branch, steps[number:], pushed)) from error
+            raise ReleaseError(message + recovery(branch, steps[number:], pushed=pushed)) from error
 
 
-def recovery(branch: str, remaining: list[list[str]], pushed: bool) -> str:
+def recovery(branch: str, remaining: list[list[str]], *, pushed: bool) -> str:
     """How to continue or discard a release that stopped before the `remaining` steps."""
     discard = [["git", "switch", "--discard-changes", "main"], ["git", "branch", "-D", branch]]
     if pushed:
         discard.append(["git", "push", "origin", "--delete", branch])
-    return "\n".join(
-        [
-            f"\n\nThe branch {branch} is still in place. To continue once the problem is fixed:\n",
-            *(f"  {shlex.join(step)}" for step in remaining),
-            "\nTo discard the release instead:\n",
-            *(f"  {shlex.join(step)}" for step in discard),
-        ]
-    )
+    text = f"\n\nThe branch {branch} is still in place."
+    if remaining:
+        text += f" To continue once the problem is fixed:\n\n{listing(remaining)}"
+    return f"{text}\n\nTo discard the release instead:\n\n{listing(discard)}"
+
+
+def listing(commands: list[list[str]]) -> str:
+    """Commands to paste into a shell, one per line."""
+    return "\n".join(f"  {shlex.join(command)}" for command in commands)
 
 
 def is_published(crate: str, version: Version) -> bool:
@@ -408,13 +427,9 @@ def is_published(crate: str, version: Version) -> bool:
     try:
         with urllib.request.urlopen(url, timeout=30) as response:
             lines = response.read().decode().splitlines()
-    except urllib.error.HTTPError as error:
-        if error.code in (404, 410):
-            return False
-        raise ReleaseError(
-            f"Looking up {crate} on crates.io failed: {error}. Try again."
-        ) from error
     except (OSError, http.client.HTTPException) as error:
+        if isinstance(error, urllib.error.HTTPError) and error.code in (404, 410):
+            return False
         raise ReleaseError(
             f"Looking up {crate} on crates.io failed: {error}. Try again."
         ) from error
@@ -446,6 +461,10 @@ def check() -> None:
 
 
 def check_ordinary_branch(branch: str) -> None:
+    """Fail if the branch itself changes the version.
+
+    Comparing with the merge base lets older branches pass after a release lands on `main`.
+    """
     base = git("merge-base", "HEAD", "origin/main")
     before = Manifest(git("show", f"{base}:Cargo.toml")).version
     after = Manifest.read().version
@@ -493,8 +512,10 @@ def check_release_branch(branch: str, version: Version) -> None:
             return f"{version} is already on crates.io and can't be reused. Pick a higher version."
 
     def not_tagged():
-        if tag_commits(f"v{version}"):
-            return f"The tag v{version} already exists. Pick a higher version, or delete the tag."
+        if tag_commits(version.tag):
+            return (
+                f"The tag {version.tag} already exists. Pick a higher version, or delete the tag."
+            )
 
     def unreleased_empty():
         if changelog.has_entries(changelog.unreleased):
@@ -582,7 +603,7 @@ def publish() -> None:
         )
 
     # Look everything up before the upload to crates.io, which can't be undone.
-    tag = f"v{version}"
+    tag = version.tag
     notes = read_changelog().notes(version)
     if tag_commits(tag) - {commit}:
         raise ReleaseError(

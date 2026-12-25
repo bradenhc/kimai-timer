@@ -146,6 +146,14 @@ def test_notes_leave_out_the_heading_and_the_link_list():
     assert changelog.notes(Version.parse("0.4.0")) == "- First.\n"
 
 
+def test_notes_keep_the_links_they_use():
+    text = CHANGELOG.replace("- Old fix.", "- Old fix, see [the docs][Docs].")
+    text += "[docs]: https://example.com/docs\n"
+    assert Changelog(text).notes(Version.parse("0.5.0")) == (
+        "### Fixed\n\n- Old fix, see [the docs][Docs].\n\n[docs]: https://example.com/docs\n"
+    )
+
+
 @pytest.mark.parametrize(
     ("wrapped", "expected"),
     [
