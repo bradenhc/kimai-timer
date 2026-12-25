@@ -13,6 +13,10 @@ and this project adheres to
 - Work has three levels, like Kimai: a customer has projects, and a project has
   activities. Time is tracked against an activity, named by its full path,
   `customer/project/activity`.
+- `kt log --by project` and `kt log --by customer` show one row per project or
+  per customer, with the same daily and grand totals as the default per-activity
+  view. `--json` leaves out the names below the chosen level.
+- `kt list --by project` and `kt list --by customer` list projects or customers.
 - `kt new acme/website/dev` creates the activity along with any missing customer
   and project, printing one line for each thing it created.
   `kt new --customer <name>` and `kt new --project <customer/project>` create

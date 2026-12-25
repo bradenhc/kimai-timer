@@ -38,13 +38,17 @@ kt out
 # Punch in to the last activity (only if punched out)
 kt in
 
-# List every activity
+# List every activity, project or customer
 kt list
+kt list --by project
+kt list --by customer
 
 # View a table showing time spent on activities
 kt log        # today
 kt log -w     # past week
 kt log -p     # past two weeks
+kt log --by project   # one row per project
+kt log --by customer  # one row per customer
 
 # View help information for more details
 kt help
@@ -85,7 +89,9 @@ punched out of. While punched in, `kt switch` does the same thing, which makes
 it easy to bounce between two activities.
 
 `kt list` prints every activity path, marking the one you are punched in to with
-`*` and the last one with `-`.
+`*` and the last one with `-`. `kt list --by project` and
+`kt list --by customer` list projects (`customer/project`) or customers instead,
+marked the same way.
 
 To record work after the fact, use `kt add`.
 
@@ -95,6 +101,13 @@ Use the `kt log` command to view a report of how much time you have spent on
 each activity, one row per activity path. By default the command only shows data
 for the current day. You can use command options to control how many days are
 displayed and the format of the output.
+
+`kt log --by project` shows one row per project (`customer/project`), and
+`kt log --by customer` one row per customer. Time is rounded once for each
+activity on each day, and a project's or customer's time is the sum of its
+activities' rounded time, so the daily totals and the grand total are the same
+whichever way you group. `--raw` lines always start with the full activity path,
+and `--json` records leave out the names below the chosen level.
 
 ## Integrating with Kimai
 

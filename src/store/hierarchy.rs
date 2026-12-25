@@ -20,9 +20,10 @@ use super::name::{Name, SEPARATOR};
 /// The segment shown for any part of an Activity Path the Event Log does not know.
 pub(crate) const UNKNOWN_SEGMENT: &str = "<unknown>";
 
-/// The kinds of element in the Local data model.
+/// The kinds of element in the Local data model, ordered from the top level down, so a level is
+/// greater than every level above it.
 ///
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Kind {
     /// A Local Customer.
     Customer,
@@ -81,6 +82,50 @@ pub(crate) struct Activity {
 
     /// Its name, unique within its Local Project.
     pub(crate) name: Name,
+}
+
+/// The names along a Local Activity's path, with [`UNKNOWN_SEGMENT`] for any the Event Log does
+/// not know.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ActivityNames {
+    /// The name of its Local Customer.
+    pub(crate) customer: String,
+
+    /// The name of its Local Project.
+    pub(crate) project: String,
+
+    /// The name of the Local Activity itself.
+    pub(crate) activity: String,
+}
+
+impl ActivityNames {
+    /// The path down to `level`: `customer`, `customer/project` or the full Activity Path.
+    ///
+    pub(crate) fn path(&self, level: Kind) -> String {
+        let segments = [&self.customer, &self.project, &self.activity];
+        let depth = match level {
+            Kind::Customer => 1,
+            Kind::Project => 2,
+            Kind::Activity => 3,
+        };
+        segments[..depth]
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(&SEPARATOR.to_string())
+    }
+}
+
+impl Default for ActivityNames {
+    /// The placeholder names of a Local Activity the Event Log does not know.
+    fn default() -> Self {
+        Self {
+            customer: UNKNOWN_SEGMENT.to_string(),
+            project: UNKNOWN_SEGMENT.to_string(),
+            activity: UNKNOWN_SEGMENT.to_string(),
+        }
+    }
 }
 
 /// Every known Local Customer, Local Project and Local Activity, indexed by ID.
@@ -168,24 +213,26 @@ impl Hierarchy {
             .filter(move |a| a.project_id == *project && a.name.matches(name))
     }
 
-    /// Returns the path of a Local Customer: just its name.
+    /// Returns the path of every element of one kind, in no particular order. Elements whose
+    /// names collide each get a path, so a path can appear more than once.
     ///
-    pub(crate) fn customer_path(&self, id: &CustomerId) -> String {
-        self.customers
-            .get(id)
-            .map_or_else(|| UNKNOWN_SEGMENT.to_string(), |c| c.name.to_string())
-    }
-
-    /// Returns the path of a Local Project: `customer/project`.
-    ///
-    pub(crate) fn project_path(&self, id: &ProjectId) -> String {
-        match self.projects.get(id) {
-            Some(p) => format!(
-                "{}{SEPARATOR}{}",
-                self.customer_path(&p.customer_id),
-                p.name
-            ),
-            None => [UNKNOWN_SEGMENT; 2].join("/"),
+    pub(crate) fn paths(&self, kind: Kind) -> Vec<String> {
+        match kind {
+            Kind::Customer => self
+                .customers
+                .values()
+                .map(|c| c.name.to_string())
+                .collect(),
+            Kind::Project => self
+                .projects
+                .keys()
+                .map(|id| self.project_names(id).path(Kind::Project))
+                .collect(),
+            Kind::Activity => self
+                .activities
+                .keys()
+                .map(|id| self.activity_path(id))
+                .collect(),
         }
     }
 
@@ -193,9 +240,40 @@ impl Hierarchy {
     /// [`UNKNOWN_SEGMENT`]s when the Event Log does not know it.
     ///
     pub(crate) fn activity_path(&self, id: &ActivityId) -> String {
+        self.activity_names(id).path(Kind::Activity)
+    }
+
+    /// Returns the names along a Local Activity's path, or placeholders when the Event Log does
+    /// not know it.
+    ///
+    pub(crate) fn activity_names(&self, id: &ActivityId) -> ActivityNames {
         match self.activities.get(id) {
-            Some(a) => format!("{}{SEPARATOR}{}", self.project_path(&a.project_id), a.name),
-            None => [UNKNOWN_SEGMENT; 3].join("/"),
+            Some(a) => ActivityNames {
+                activity: a.name.to_string(),
+                ..self.project_names(&a.project_id)
+            },
+            None => ActivityNames::default(),
         }
+    }
+
+    /// The names of a Local Project and its Local Customer, with a placeholder Local Activity.
+    ///
+    fn project_names(&self, id: &ProjectId) -> ActivityNames {
+        match self.projects.get(id) {
+            Some(p) => ActivityNames {
+                customer: self.customer_name(&p.customer_id).to_string(),
+                project: p.name.to_string(),
+                ..ActivityNames::default()
+            },
+            None => ActivityNames::default(),
+        }
+    }
+
+    /// The name of a Local Customer, or the placeholder segment when it is unknown.
+    ///
+    fn customer_name(&self, id: &CustomerId) -> &str {
+        self.customers
+            .get(id)
+            .map_or(UNKNOWN_SEGMENT, |c| c.name.as_str())
     }
 }
