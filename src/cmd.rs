@@ -8,20 +8,27 @@
 //! Activity Path (or a placeholder path), start and end in local time, listed in order of start.
 //!
 //! It also holds [`Target`], the flags that switch a command's target from a Local Activity to a
-//! Local Project or Local Customer, for the commands that act on any kind of element.
+//! Local Project or Local Customer, for the commands that act on any kind of element, and
+//! [`describe_period`], the one line that names a period of work in `kt amend` and `kt delete`.
 
 mod add;
+mod amend;
 mod archive;
+mod delete;
 mod r#in;
 mod list;
 mod log;
 mod new;
 mod out;
 mod rename;
+mod select;
 mod switch;
+mod when;
 
 pub(crate) use add::CommandAdd;
+pub(crate) use amend::CommandAmend;
 pub(crate) use archive::{CommandArchive, CommandUnarchive};
+pub(crate) use delete::CommandDelete;
 pub(crate) use r#in::CommandIn;
 pub(crate) use list::CommandList;
 pub(crate) use log::CommandLog;
@@ -36,7 +43,7 @@ use anyhow::{Error, Result, bail};
 use chrono::{DateTime, Local, Utc};
 use clap::{Args, ValueEnum};
 
-use crate::store::{Archived, Element, Interval, Kind, OverlapError, Session, Store};
+use crate::store::{Archived, Element, Interval, Kind, OverlapError, Period, Session, Store};
 
 /// The format used to show a recorded time in local time.
 const LOCAL_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
@@ -95,6 +102,18 @@ impl Target {
 
         store.resolve(path, kind, archived)
     }
+}
+
+/// Names one period of work on a line: `<path> <start> - <end>`, in local time, with `now` as the
+/// end of the open Local Session.
+///
+fn describe_period(store: &Store, period: &Period) -> String {
+    let end = period.end().map_or_else(|| "now".to_string(), local);
+    format!(
+        "{} {} - {end}",
+        store.activity_path(period.activity_id()),
+        local(period.start())
+    )
 }
 
 /// Lists periods of work one per line, in order of start, each with its Activity Path, start and

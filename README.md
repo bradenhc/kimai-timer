@@ -113,10 +113,10 @@ The new name is a single name, never a path, so a rename never moves anything.
 It is refused if a sibling already has that name, but changing only the case of
 a name is fine.
 
-Nothing is ever deleted, but when work is finished you can hide it with
-`kt archive`, which takes the same targets as `kt rename`. Archiving a customer
-or project hides everything beneath it too, and `kt` prints how many activities
-it hid:
+Customers, projects and activities are never deleted, but when work is finished
+you can hide it with `kt archive`, which takes the same targets as `kt rename`.
+Archiving a customer or project hides everything beneath it too, and `kt` prints
+how many activities it hid:
 
 ```sh
 kt archive --customer acme
@@ -145,6 +145,28 @@ kt add acme/website/dev --start-date 2026-06-01 --start-time 09:00 \
 Times in the future are refused unless you pass `--future`, for example to enter
 planned leave. Adding an interval never changes the last activity, so `kt in`
 still resumes your live work.
+
+To correct a mistake, use `kt amend` or `kt delete`. Choose the interval, or the
+session you are punched in to, with `--at`: a moment in local time
+(`2026-06-01T10:30`, or `10:30` for today) picks the one containing it, `now`
+picks the open session, and `last` picks the interval recorded most recently.
+
+```sh
+kt amend --at 10:30 --start-time 09:00
+kt amend --at now --activity website/qa
+kt delete --at last
+```
+
+`kt amend` takes `--activity` and the same start and end flags as `kt add`, and
+changes only what you pass; it prints the period before and after. It refuses an
+end for the open session (punch out with `kt out` instead), a change that would
+overlap other recorded time, and moving time onto an archived activity. Time
+already on an archived activity can still have its start or end corrected.
+`kt delete` shows the period and asks before deleting it; `-y` (`--yes`) skips
+the question, and without a terminal to ask on it is required. Deleting the open
+session discards it without recording any time. If a moment falls inside two
+overlapping periods, `--at` lists both so you can pick a moment only one of them
+contains. `kt in` always resumes the last activity as corrected.
 
 ## Viewing Reports
 

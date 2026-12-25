@@ -100,8 +100,14 @@ pub(crate) enum Command {
     #[clap(visible_alias = "a")]
     Add(cmd::CommandAdd),
 
+    /// Correct an interval or the open session
+    Amend(cmd::CommandAmend),
+
     /// Hide an activity, project or customer going forward
     Archive(cmd::CommandArchive),
+
+    /// Delete an interval or discard the open session
+    Delete(cmd::CommandDelete),
 
     /// List every activity by its full path
     #[clap(visible_alias = "ls")]
@@ -162,7 +168,9 @@ fn run_main() -> Result<()> {
     // Commands that only read borrow the store immutably; the rest need to append to the log.
     match config.command {
         Command::Add(cmd) => cmd.execute(&mut store),
+        Command::Amend(cmd) => cmd.execute(&mut store),
         Command::Archive(cmd) => cmd.execute(&mut store),
+        Command::Delete(cmd) => cmd.execute(&mut store),
         Command::List(cmd) => cmd.execute(&store),
         Command::Log(cmd) => cmd.execute(&store),
         Command::In(cmd) => cmd.execute(&mut store),

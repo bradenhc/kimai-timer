@@ -14,10 +14,16 @@
 //! creating beneath an archived ancestor, and no archiving the open Local Session's Local
 //! Activity. Replay applies only structural ones, so a damaged or merged log still loads: it
 //! skips, with a warning, an element created under an unknown parent, a rename, archive or
-//! unarchive of an unknown element, a second `SessionOpened` while one is open, and a close of a
-//! Local Session that is not open. It never drops time: a period on an unknown Local Activity is
+//! unarchive of an unknown element, a second `SessionOpened` while one is open, a close, Amend or
+//! Delete of a Local Session that is not open, and an Amend or Delete of a Local Interval that is
+//! unknown or already Deleted (a Delete is final). It never drops time: a period on an unknown Local Activity is
 //! kept and reported under a placeholder path. Names that collide after replay are kept, and
 //! lookups report them as ambiguous.
+//!
+//! An Amend is a full replacement keyed by the original ID, so the later one in the log wins, and
+//! it never turns a Local Session into a Local Interval or back. Amending a Local Interval
+//! replaces it in place, so the Local Intervals stay in the order they were made; that order is
+//! what `--at last` and the Last Local Activity follow.
 //!
 //! An element counts as archived if it or any ancestor was archived itself. Archive and Unarchive
 //! change only the element's own flag, so unarchiving a parent returns each child to its own state.
@@ -287,6 +293,41 @@ impl Store {
         })
     }
 
+    /// Returns every period containing the moment `at`, in order of start: each Local Interval
+    /// with `start <= at < end`, and the open Local Session if it started at or before `at` and
+    /// `at` is before now.
+    ///
+    /// More than one period means `at` falls inside an Overlap.
+    ///
+    pub(crate) fn periods_at(&self, at: DateTime<Utc>) -> Vec<Period> {
+        let now = Utc::now().truncate_to_second();
+        let mut found: Vec<Period> = self
+            .state
+            .intervals
+            .iter()
+            .filter(|i| i.start <= at && at < i.end)
+            .cloned()
+            .map(Period::Interval)
+            .collect();
+        if let Some(s) = self
+            .state
+            .session
+            .as_ref()
+            .filter(|s| s.start <= at && at < now)
+        {
+            found.push(Period::Session(s.clone()));
+        }
+        found.sort_by_key(Period::start);
+        found
+    }
+
+    /// Returns the Local Interval made most recently, by Event Log order, even if an older one was
+    /// Amended since. Never the Local Session.
+    ///
+    pub(crate) fn last_interval(&self) -> Option<&Interval> {
+        self.state.intervals.last()
+    }
+
     /// Opens a Local Session on a Local Activity, closing any Local Session already open.
     ///
     /// Both events are written in a single append, so a Switch cannot be observed or interrupted
@@ -369,23 +410,7 @@ impl Store {
     ) -> Result<&Interval> {
         self.require_trackable(&id)?;
 
-        if end <= start {
-            bail!("interval end must be after its start");
-        }
-
-        // The open session has only run until now, so planned time after now never Overlaps it.
-        let now = Utc::now().truncate_to_second();
-        let intervals = self.overlapping(start, end);
-        let session = self
-            .state
-            .session
-            .as_ref()
-            .filter(|s| overlap::overlaps(s.start, now, start, end))
-            .cloned();
-
-        if !intervals.is_empty() || session.is_some() {
-            return Err(OverlapError { intervals, session }.into());
-        }
+        self.require_free_interval(start, end, None)?;
 
         self.commit(vec![Event::IntervalCreated {
             activity_id: id,
@@ -397,6 +422,97 @@ impl Store {
             .intervals
             .last()
             .ok_or_else(|| anyhow!("newly added interval is missing from the store"))
+    }
+
+    /// Amends a Local Interval: replaces its Local Activity, start and end, keeping its ID.
+    ///
+    /// Moving it onto a different Local Activity is refused if that one is archived; changing only
+    /// the start or end of an Interval already on an archived Local Activity is allowed. Fails with
+    /// an [`OverlapError`], writing nothing, if the amended Interval would Overlap another period.
+    ///
+    pub(crate) fn amend_interval(
+        &mut self,
+        id: &IntervalId,
+        activity_id: ActivityId,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<()> {
+        let Some(current) = self.state.intervals.iter().find(|i| i.id == *id) else {
+            bail!("no interval with ID {id}");
+        };
+        if current.activity_id != activity_id {
+            self.require_trackable(&activity_id)?;
+        }
+        // Moving it to another Local Activity alone creates no new Overlap.
+        if (current.start, current.end) != (start, end) {
+            self.require_free_interval(start, end, Some(id))?;
+        }
+
+        self.commit(vec![Event::IntervalAmended {
+            interval_id: id.clone(),
+            activity_id,
+            start,
+            end,
+        }])
+    }
+
+    /// Amends the open Local Session: replaces its Local Activity and start, leaving it open.
+    ///
+    /// Refused if the start is in the future or if it moves onto a different, archived Local
+    /// Activity. Fails with an [`OverlapError`], writing nothing, if the Local Session would then
+    /// Overlap a Local Interval up to now.
+    ///
+    pub(crate) fn amend_session(
+        &mut self,
+        activity_id: ActivityId,
+        start: DateTime<Utc>,
+    ) -> Result<()> {
+        let Some(session) = &self.state.session else {
+            bail!("no current session");
+        };
+        if session.activity_id != activity_id {
+            self.require_trackable(&activity_id)?;
+        }
+
+        let now = Utc::now().truncate_to_second();
+        if start > now {
+            bail!("the session cannot start in the future");
+        }
+        let intervals = self.overlapping(start, now.max(start + Duration::seconds(1)));
+        if !intervals.is_empty() {
+            return Err(OverlapError {
+                intervals,
+                session: None,
+            }
+            .into());
+        }
+
+        self.commit(vec![Event::SessionAmended {
+            session_id: session.id.clone(),
+            activity_id,
+            start,
+        }])
+    }
+
+    /// Discards the open Local Session without making a Local Interval.
+    ///
+    pub(crate) fn delete_session(&mut self) -> Result<()> {
+        let Some(session) = &self.state.session else {
+            bail!("no current session");
+        };
+        let session_id = session.id.clone();
+        self.commit(vec![Event::SessionDeleted { session_id }])
+    }
+
+    /// Deletes a Local Interval. The delete is final.
+    ///
+    pub(crate) fn delete_interval(&mut self, id: &IntervalId) -> Result<()> {
+        if !self.state.intervals.iter().any(|i| i.id == *id) {
+            bail!("no interval with ID {id}");
+        }
+        self.commit(vec![Event::IntervalDeleted {
+            interval_id: id.clone(),
+        }])
     }
 
     /// Archives an element, hiding it and everything beneath it going forward.
@@ -590,6 +706,38 @@ impl Store {
                 "activity '{}' is archived: unarchive it to track time on it",
                 h.activity_path(id)
             );
+        }
+        Ok(())
+    }
+
+    /// Fails unless an Interval from `start` to `end` is a positive span that Overlaps no other
+    /// period: no Interval but the one named by `except`, and not the open Local Session.
+    ///
+    /// Fails with an [`OverlapError`] naming every period it would Overlap.
+    ///
+    fn require_free_interval(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        except: Option<&IntervalId>,
+    ) -> Result<()> {
+        if end <= start {
+            bail!("interval end must be after its start");
+        }
+
+        // The open session has only run until now, so planned time after now never Overlaps it.
+        let now = Utc::now().truncate_to_second();
+        let mut intervals = self.overlapping(start, end);
+        intervals.retain(|i| Some(&i.id) != except);
+        let session = self
+            .state
+            .session
+            .as_ref()
+            .filter(|s| overlap::overlaps(s.start, now, start, end))
+            .cloned();
+
+        if !intervals.is_empty() || session.is_some() {
+            return Err(OverlapError { intervals, session }.into());
         }
         Ok(())
     }
@@ -960,22 +1108,7 @@ impl State {
                 });
             }
 
-            // A Local Interval made by Punching Out keeps the ID of the Event that opened it, so it
-            // stays addressable by a later Amend or Delete.
-            Event::SessionClosed { session_id, at } => {
-                let Some(session) = self.session.take_if(|s| s.id == session_id) else {
-                    return Err("it closes a session that is not open".into());
-                };
-
-                let interval_id = IntervalId::from(session.id);
-                self.closed.push(interval_id.clone());
-                self.intervals.push(Interval {
-                    id: interval_id,
-                    activity_id: session.activity_id,
-                    start: session.start,
-                    end: at,
-                });
-            }
+            Event::SessionClosed { session_id, at } => self.close_session(&session_id, at)?,
 
             Event::IntervalCreated {
                 activity_id,
@@ -989,8 +1122,99 @@ impl State {
                     end,
                 });
             }
+
+            Event::IntervalAmended {
+                interval_id,
+                activity_id,
+                start,
+                end,
+            } => self.amend_interval(&interval_id, activity_id, start, end)?,
+            Event::IntervalDeleted { interval_id } => self.delete_interval(&interval_id)?,
+            Event::SessionAmended {
+                session_id,
+                activity_id,
+                start,
+            } => self.amend_session(&session_id, activity_id, start)?,
+            Event::SessionDeleted { session_id } => self.delete_session(&session_id)?,
         }
 
+        Ok(())
+    }
+
+    /// Closes the open Local Session at `at`, turning it into a Local Interval, or says why it
+    /// cannot: it is not open.
+    ///
+    /// The Local Interval keeps the ID of the Event that opened the Local Session, so it stays
+    /// addressable by a later Amend or Delete.
+    ///
+    fn close_session(&mut self, id: &SessionId, at: DateTime<Utc>) -> Result<(), String> {
+        let Some(session) = self.session.take_if(|s| s.id == *id) else {
+            return Err("it closes a session that is not open".into());
+        };
+
+        let interval_id = IntervalId::from(session.id);
+        self.closed.push(interval_id.clone());
+        self.intervals.push(Interval {
+            id: interval_id,
+            activity_id: session.activity_id,
+            start: session.start,
+            end: at,
+        });
+        Ok(())
+    }
+
+    /// Replaces a Local Interval's Local Activity, start and end, or says why it cannot: it is
+    /// unknown or was Deleted.
+    ///
+    fn amend_interval(
+        &mut self,
+        id: &IntervalId,
+        activity_id: ActivityId,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<(), String> {
+        let Some(interval) = self.intervals.iter_mut().find(|i| i.id == *id) else {
+            return Err("it amends an unknown or deleted interval".into());
+        };
+        interval.activity_id = activity_id;
+        interval.start = start;
+        interval.end = end;
+        Ok(())
+    }
+
+    /// Removes a Local Interval for good, or says why it cannot: it is unknown or already Deleted.
+    ///
+    fn delete_interval(&mut self, id: &IntervalId) -> Result<(), String> {
+        let Some(at) = self.intervals.iter().position(|i| i.id == *id) else {
+            return Err("it deletes an unknown or deleted interval".into());
+        };
+        self.intervals.remove(at);
+        Ok(())
+    }
+
+    /// Replaces the open Local Session's Local Activity and start, or says why it cannot: it is
+    /// not open. An Amend never reaches a Local Session once it is closed or Deleted.
+    ///
+    fn amend_session(
+        &mut self,
+        id: &SessionId,
+        activity_id: ActivityId,
+        start: DateTime<Utc>,
+    ) -> Result<(), String> {
+        let Some(session) = self.session.as_mut().filter(|s| s.id == *id) else {
+            return Err("it amends a session that is not open".into());
+        };
+        session.activity_id = activity_id;
+        session.start = start;
+        Ok(())
+    }
+
+    /// Discards the open Local Session, or says why it cannot: it is not open.
+    ///
+    fn delete_session(&mut self, id: &SessionId) -> Result<(), String> {
+        if self.session.take_if(|s| s.id == *id).is_none() {
+            return Err("it deletes a session that is not open".into());
+        }
         Ok(())
     }
 
@@ -1040,6 +1264,46 @@ pub(crate) struct Session {
 
     /// When work began.
     pub(crate) start: DateTime<Utc>,
+}
+
+/// A period of work that can be Amended or Deleted: the open Local Session or a Local Interval.
+///
+#[derive(Clone, Debug)]
+pub(crate) enum Period {
+    /// The open Local Session.
+    Session(Session),
+
+    /// A Local Interval.
+    Interval(Interval),
+}
+
+impl Period {
+    /// The Local Activity the work belongs to.
+    ///
+    pub(crate) fn activity_id(&self) -> &ActivityId {
+        match self {
+            Self::Session(s) => &s.activity_id,
+            Self::Interval(i) => &i.activity_id,
+        }
+    }
+
+    /// When the work began.
+    ///
+    pub(crate) fn start(&self) -> DateTime<Utc> {
+        match self {
+            Self::Session(s) => s.start,
+            Self::Interval(i) => i.start,
+        }
+    }
+
+    /// When the work ended, or `None` for the open Local Session.
+    ///
+    pub(crate) fn end(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Session(_) => None,
+            Self::Interval(i) => Some(i.end),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2378,6 +2642,347 @@ mod tests {
 
         assert!(store.session().is_some());
         assert_eq!(store.intervals(), []);
+    }
+
+    // --- Amending and Deleting -----------------------------------------------------------------
+
+    #[test]
+    fn amending_an_interval_replaces_it_in_place_and_survives_reopening() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev"), ("a2", "qa")]);
+        lines.push(interval_line("i1", "a1", at(-7200), at(-3600)));
+        seed(dir.path(), &lines);
+        let mut store = store_in(&dir);
+        let i1 = store.intervals()[0].id.clone();
+        let qa = id_of(&store, "qa");
+
+        store
+            .amend_interval(&i1, qa.clone(), at(-9000), at(-3600))
+            .unwrap();
+
+        let reopened = store_in(&dir);
+        assert_eq!(event_types(dir.path()).last().unwrap(), "IntervalAmended");
+        let amended = &reopened.intervals()[0];
+        assert_eq!(amended.id, i1);
+        assert_eq!(amended.activity_id, qa);
+        assert_eq!((amended.start, amended.end), (at(-9000), at(-3600)));
+    }
+
+    #[test]
+    fn amending_an_interval_into_another_period_is_rejected_and_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(interval_line("i1", "a1", at(-9000), at(-7200)));
+        lines.push(interval_line("i2", "a1", at(-5400), at(-3600)));
+        lines.push(opened_line("s1", "a1", at(-1800)));
+        seed(dir.path(), &lines);
+        let before = log_contents(dir.path());
+        let mut store = store_in(&dir);
+        let dev = id_of(&store, "dev");
+        let i2 = store.intervals()[1].id.clone();
+
+        let into_interval = store.amend_interval(&i2, dev.clone(), at(-8000), at(-3600));
+        assert_eq!(rejected_ids(into_interval), ["i1"]);
+
+        let Err(err) = store.amend_interval(&i2, dev.clone(), at(-5400), at(-1000)) else {
+            panic!("expected an overlap with the session");
+        };
+        assert!(
+            err.downcast_ref::<OverlapError>()
+                .unwrap()
+                .session
+                .is_some()
+        );
+
+        assert!(
+            store
+                .amend_interval(&i2, dev.clone(), at(-3600), at(-5400))
+                .is_err()
+        );
+        assert_eq!(
+            before,
+            log_contents(dir.path()),
+            "a rejected amend must write nothing"
+        );
+
+        // An Interval never Overlaps its own old self.
+        store
+            .amend_interval(&i2, dev, at(-6000), at(-3000))
+            .unwrap();
+    }
+
+    #[test]
+    fn amending_onto_an_archived_activity_is_refused_but_its_own_times_can_change() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev"), ("a2", "qa")]);
+        lines.push(interval_line("i1", "a1", at(-7200), at(-3600)));
+        lines.push(interval_line("i2", "a2", at(-12000), at(-10000)));
+        lines.push(line("x1", "ActivityArchived", r#"{"activity_id":"a2"}"#));
+        seed(dir.path(), &lines);
+        let mut store = store_in(&dir);
+        let dev = id_of(&store, "dev");
+        let qa = store.resolve_activity("qa", Archived::Include).unwrap();
+        let i1 = store.intervals()[0].id.clone();
+        let i2 = store.intervals()[1].id.clone();
+
+        let err = store
+            .amend_interval(&i1, qa.clone(), at(-7200), at(-3600))
+            .unwrap_err();
+        assert!(err.to_string().contains("archived"), "{err}");
+
+        store
+            .amend_interval(&i2, qa, at(-13000), at(-10000))
+            .unwrap();
+        assert_eq!(store.intervals()[0].activity_id, dev);
+    }
+
+    #[test]
+    fn amending_the_session_moves_its_start_and_activity_and_keeps_it_open() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev"), ("a2", "qa")]);
+        lines.push(interval_line("i1", "a1", at(-9000), at(-7200)));
+        lines.push(opened_line("s1", "a1", at(-1800)));
+        seed(dir.path(), &lines);
+        let mut store = store_in(&dir);
+        let qa = id_of(&store, "qa");
+
+        store.amend_session(qa.clone(), at(-3600)).unwrap();
+
+        let reopened = store_in(&dir);
+        assert_eq!(event_types(dir.path()).last().unwrap(), "SessionAmended");
+        let session = reopened.session().unwrap();
+        assert_eq!((&session.activity_id, session.start), (&qa, at(-3600)));
+        assert_eq!(reopened.intervals().len(), 1);
+    }
+
+    #[test]
+    fn amending_the_session_is_refused_into_an_interval_the_future_or_an_archived_activity() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev"), ("a2", "qa")]);
+        lines.push(interval_line("i1", "a1", at(-9000), at(-7200)));
+        lines.push(opened_line("s1", "a1", at(-1800)));
+        lines.push(line("x1", "ActivityArchived", r#"{"activity_id":"a2"}"#));
+        seed(dir.path(), &lines);
+        let before = log_contents(dir.path());
+        let mut store = store_in(&dir);
+        let dev = id_of(&store, "dev");
+        let qa = store.resolve_activity("qa", Archived::Include).unwrap();
+
+        assert_eq!(
+            rejected_ids(store.amend_session(dev.clone(), at(-8000))),
+            ["i1"]
+        );
+        assert!(store.amend_session(dev.clone(), at(600)).is_err());
+        assert!(store.amend_session(qa, at(-1800)).is_err());
+        assert!(store.amend_session(dev, at(-7200)).is_ok());
+
+        assert_eq!(event_types(dir.path()).len(), before.lines().count() + 1);
+    }
+
+    #[test]
+    fn amending_or_deleting_without_a_session_is_an_error() {
+        let dir = tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.create_activity("acme/website/dev").unwrap();
+        let dev = id_of(&store, "dev");
+
+        assert!(store.amend_session(dev, Utc::now()).is_err());
+        assert!(store.delete_session().is_err());
+    }
+
+    #[test]
+    fn moving_an_interval_without_changing_its_times_never_checks_them() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev"), ("a2", "qa")]);
+        // A Punch Out in the same second leaves an empty Interval; a merged log, an Overlap.
+        lines.push(interval_line("i1", "a1", at(-3600), at(-3600)));
+        lines.push(interval_line("i2", "a1", at(-9000), at(-7200)));
+        lines.push(interval_line("i3", "a1", at(-8000), at(-6000)));
+        seed(dir.path(), &lines);
+        let mut store = store_in(&dir);
+        let qa = id_of(&store, "qa");
+
+        for i in store.intervals().to_vec() {
+            store
+                .amend_interval(&i.id, qa.clone(), i.start, i.end)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn deleting_removes_an_interval_or_discards_the_session_for_good() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(interval_line("i1", "a1", at(-9000), at(-7200)));
+        lines.push(interval_line("i2", "a1", at(-5400), at(-3600)));
+        lines.push(opened_line("s1", "a1", at(-1800)));
+        seed(dir.path(), &lines);
+        let mut store = store_in(&dir);
+        let i1 = store.intervals()[0].id.clone();
+
+        store.delete_interval(&i1).unwrap();
+        store.delete_session().unwrap();
+
+        let reopened = store_in(&dir);
+        assert_eq!(ids(reopened.intervals()), ["i2"]);
+        assert!(reopened.session().is_none());
+        assert!(store.delete_interval(&i1).is_err());
+    }
+
+    #[test]
+    fn the_last_activity_follows_amends_and_deletes_of_closed_sessions() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev"), ("a2", "qa"), ("a3", "ops")]);
+        lines.push(opened_line("s1", "a1", at(-9000)));
+        lines.push(closed_line("x1", "s1", at(-7200)));
+        lines.push(opened_line("s2", "a2", at(-5400)));
+        lines.push(closed_line("x2", "s2", at(-3600)));
+        seed(dir.path(), &lines);
+        let mut store = store_in(&dir);
+        let (dev, ops) = (id_of(&store, "dev"), id_of(&store, "ops"));
+        let s2 = store.intervals()[1].id.clone();
+
+        store
+            .amend_interval(&s2, ops.clone(), at(-5400), at(-3600))
+            .unwrap();
+        assert_eq!(store.last_activity(), Some(&ops));
+
+        store.delete_interval(&s2).unwrap();
+        assert_eq!(store.last_activity(), Some(&dev));
+        assert_eq!(store_in(&dir).last_activity(), Some(&dev));
+    }
+
+    #[test]
+    fn replay_skips_an_amend_of_a_deleted_target() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(interval_line("i1", "a1", at(-9000), at(-7200)));
+        lines.push(line("d1", "IntervalDeleted", r#"{"interval_id":"i1"}"#));
+        lines.push(line(
+            "m1",
+            "IntervalAmended",
+            &format!(
+                r#"{{"interval_id":"i1","activity_id":"a1","start":{},"end":{}}}"#,
+                at(-5400).timestamp(),
+                at(-3600).timestamp()
+            ),
+        ));
+        lines.push(opened_line("s1", "a1", at(-1800)));
+        lines.push(line("d2", "SessionDeleted", r#"{"session_id":"s1"}"#));
+        lines.push(line(
+            "m2",
+            "SessionAmended",
+            &format!(
+                r#"{{"session_id":"s1","activity_id":"a1","start":{}}}"#,
+                at(-1200).timestamp()
+            ),
+        ));
+        seed(dir.path(), &lines);
+
+        let store = store_in(&dir);
+
+        assert_eq!(store.intervals(), []);
+        assert!(store.session().is_none());
+    }
+
+    #[test]
+    fn the_session_cannot_be_amended_or_deleted_as_an_interval_once_closed() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(opened_line("s1", "a1", at(-3600)));
+        lines.push(closed_line("x1", "s1", at(-1800)));
+        lines.push(line(
+            "m1",
+            "SessionAmended",
+            &format!(
+                r#"{{"session_id":"s1","activity_id":"a1","start":{}}}"#,
+                at(-7200).timestamp()
+            ),
+        ));
+        seed(dir.path(), &lines);
+
+        let store = store_in(&dir);
+
+        assert!(store.session().is_none());
+        assert_eq!(store.intervals()[0].start, at(-3600));
+    }
+
+    // --- Selecting periods ----------------------------------------------------------------------
+
+    /// Describes each period by its kind and start offset, for comparing selections.
+    fn starts(periods: &[Period]) -> Vec<(&'static str, DateTime<Utc>)> {
+        periods
+            .iter()
+            .map(|p| match p {
+                Period::Session(s) => ("session", s.start),
+                Period::Interval(i) => ("interval", i.start),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_periods_at_a_moment_are_those_containing_it_half_open() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(interval_line("i1", "a1", at(-9000), at(-7200)));
+        lines.push(opened_line("s1", "a1", at(-3600)));
+        seed(dir.path(), &lines);
+        let store = store_in(&dir);
+
+        assert_eq!(
+            starts(&store.periods_at(at(-9000))),
+            [("interval", at(-9000))]
+        );
+        assert_eq!(starts(&store.periods_at(at(-7200))), []);
+        assert_eq!(starts(&store.periods_at(at(-60))), [("session", at(-3600))]);
+        assert_eq!(starts(&store.periods_at(at(60))), []);
+    }
+
+    #[test]
+    fn a_moment_inside_an_overlap_gives_both_periods_in_order_of_start() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(interval_line("i1", "a1", at(-5400), at(-1800)));
+        lines.push(opened_line("s1", "a1", at(-7200)));
+        seed(dir.path(), &lines);
+        let store = store_in(&dir);
+
+        assert_eq!(
+            starts(&store.periods_at(at(-3600))),
+            [("session", at(-7200)), ("interval", at(-5400))]
+        );
+    }
+
+    #[test]
+    fn the_last_interval_is_the_one_made_most_recently_even_after_an_older_amend() {
+        let dir = tempdir().unwrap();
+        let (_, at) = clock();
+        let mut lines = acme_website(&[("a1", "dev")]);
+        lines.push(interval_line("i1", "a1", at(-9000), at(-7200)));
+        lines.push(interval_line("i2", "a1", at(-20000), at(-18000)));
+        lines.push(opened_line("s1", "a1", at(-1800)));
+        seed(dir.path(), &lines);
+        let mut store = store_in(&dir);
+        let dev = id_of(&store, "dev");
+        let i1 = store.intervals()[0].id.clone();
+
+        store
+            .amend_interval(&i1, dev, at(-9600), at(-7200))
+            .unwrap();
+
+        assert_eq!(store.last_interval().unwrap().id.to_string(), "i2");
     }
 
     #[test]

@@ -33,6 +33,11 @@ and this project adheres to
   can't be punched in to or have time added. `kt list -a/--all` shows them,
   tagged `(archived)`. Archived time stays in every report, and unarchiving
   returns each child to its own state.
+- `kt amend` corrects the activity, start or end of an interval, or the activity
+  or start of the session you are punched in to, and prints it before and after.
+  `kt delete` deletes an interval or discards the open session after asking
+  (`-y/--yes` skips the question). Both choose the period with
+  `--at <YYYY-MM-DDTHH:MM|HH:MM|now|last>`.
 
 ### Changed
 

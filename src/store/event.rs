@@ -264,6 +264,26 @@ pub(crate) enum Event {
         at: DateTime<Utc>,
     },
 
+    /// The open Local Session was corrected. A full replacement: the later Amend in the log wins.
+    /// It never closes the Local Session.
+    SessionAmended {
+        /// The Local Session corrected.
+        session_id: SessionId,
+
+        /// The Local Activity being worked on.
+        activity_id: ActivityId,
+
+        /// When work began.
+        #[serde(with = "chrono::serde::ts_seconds")]
+        start: DateTime<Utc>,
+    },
+
+    /// The open Local Session was discarded without making a Local Interval.
+    SessionDeleted {
+        /// The Local Session discarded.
+        session_id: SessionId,
+    },
+
     /// A Local Interval was recorded directly, without opening a Local Session.
     IntervalCreated {
         /// The Local Activity the work belongs to.
@@ -276,6 +296,29 @@ pub(crate) enum Event {
         /// When the work ended.
         #[serde(with = "chrono::serde::ts_seconds")]
         end: DateTime<Utc>,
+    },
+
+    /// A Local Interval was corrected. A full replacement: the later Amend in the log wins.
+    IntervalAmended {
+        /// The Local Interval corrected.
+        interval_id: IntervalId,
+
+        /// The Local Activity the work belongs to.
+        activity_id: ActivityId,
+
+        /// When the work began.
+        #[serde(with = "chrono::serde::ts_seconds")]
+        start: DateTime<Utc>,
+
+        /// When the work ended.
+        #[serde(with = "chrono::serde::ts_seconds")]
+        end: DateTime<Utc>,
+    },
+
+    /// A Local Interval was deleted. Final: replay skips any later Event that targets it.
+    IntervalDeleted {
+        /// The Local Interval deleted.
+        interval_id: IntervalId,
     },
 }
 

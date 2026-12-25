@@ -872,3 +872,294 @@ fn new_and_rename_collide_with_an_archived_sibling_and_archived_elements_can_be_
     );
     kt(&dir, &["new", "acme/website/dev"]).success();
 }
+
+// --- Correcting time ----------------------------------------------------------------------------
+
+/// Yesterday at `time` (HH:MM), as an `--at` moment.
+fn yesterday_at(time: &str) -> String {
+    format!("{}T{time}", yesterday())
+}
+
+/// Yesterday at `time` (HH:MM:SS), as `kt` shows a recorded time.
+fn shown(time: &str) -> String {
+    format!("{} {time}", yesterday())
+}
+
+#[test]
+fn amend_at_a_moment_changes_only_what_is_passed_and_log_reflects_it() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    add(&dir, "dev", "10:00", "11:00");
+
+    let out = stdout(
+        &dir,
+        &[
+            "amend",
+            "--at",
+            &yesterday_at("10:30"),
+            "--start-time",
+            "09:00",
+        ],
+    );
+
+    assert_eq!(
+        out,
+        format!(
+            "Amended acme/website/dev {} - {} -> acme/website/dev {} - {}\n",
+            shown("10:00:00"),
+            shown("11:00:00"),
+            shown("09:00:00"),
+            shown("11:00:00")
+        )
+    );
+    let raw = stdout(&dir, &["log", "--days", "2", "--raw"]);
+    assert!(
+        raw.contains(&format!(
+            "{} - {} (02:00)",
+            shown("09:00:00"),
+            shown("11:00:00")
+        )),
+        "{raw}"
+    );
+}
+
+#[test]
+fn amend_at_a_time_of_day_selects_today() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "me/time-off/leave"]).success();
+    let today = chrono::Local::now().date_naive().to_string();
+    kt(
+        &dir,
+        &[
+            "add",
+            "leave",
+            "--future",
+            "--start-date",
+            &today,
+            "--start-time",
+            "23:00",
+            "--end-date",
+            &today,
+            "--end-time",
+            "23:30",
+        ],
+    )
+    .success();
+
+    let out = stdout(
+        &dir,
+        &["amend", "--at", "23:10", "--future", "--end-time", "23:45"],
+    );
+
+    assert!(out.ends_with(&format!("{today} 23:45:00\n")), "{out}");
+}
+
+#[test]
+fn amend_now_moves_the_session_but_never_punches_out() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["new", "acme/website/other"]).success();
+    kt(&dir, &["in", "dev"]).success();
+
+    let out = stdout(&dir, &["amend", "--at", "now", "--activity", "other"]);
+    assert!(out.starts_with("Amended acme/website/dev "), "{out}");
+    assert!(out.contains(" - now -> acme/website/other "), "{out}");
+    assert!(out.ends_with(" - now\n"), "{out}");
+    assert!(stdout(&dir, &["list"]).contains("* acme/website/other"));
+
+    let before = log_lines(&dir);
+    let err = failure(&dir, &["amend", "--at", "now", "--end-time", "23:59"]);
+    assert!(err.contains("never punches out"), "{err}");
+    assert_eq!(log_lines(&dir), before);
+}
+
+#[test]
+fn amend_last_picks_the_most_recently_made_interval_even_after_an_older_amend() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    add(&dir, "dev", "13:00", "14:00");
+    add(&dir, "dev", "09:00", "10:00");
+    kt(
+        &dir,
+        &[
+            "amend",
+            "--at",
+            &yesterday_at("13:30"),
+            "--start-time",
+            "12:00",
+        ],
+    )
+    .success();
+
+    let out = stdout(&dir, &["amend", "--at", "last", "--end-time", "10:30"]);
+
+    assert!(
+        out.ends_with(&format!("{} - {}\n", shown("09:00:00"), shown("10:30:00"))),
+        "{out}"
+    );
+}
+
+#[test]
+fn amend_is_refused_into_an_overlap_or_onto_an_archived_activity() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["new", "acme/website/old"]).success();
+    kt(&dir, &["archive", "old"]).success();
+    add(&dir, "dev", "09:00", "10:00");
+    add(&dir, "dev", "11:00", "12:00");
+    let before = log_lines(&dir);
+    let at = yesterday_at("11:30");
+
+    let err = failure(&dir, &["amend", "--at", &at, "--start-time", "09:30"]);
+    assert!(err.contains("cannot amend interval"), "{err}");
+    assert!(err.contains(&shown("09:00:00")), "{err}");
+
+    let err = failure(&dir, &["amend", "--at", &at, "--activity", "old"]);
+    assert!(err.contains("no activity matches 'old'"), "{err}");
+    assert_eq!(log_lines(&dir), before);
+}
+
+#[test]
+fn amend_needs_a_selector_and_something_to_change() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    add(&dir, "dev", "09:00", "10:00");
+
+    let err = failure(&dir, &["amend", "--start-time", "08:00"]);
+    assert!(err.contains("--at"), "{err}");
+
+    let err = failure(&dir, &["amend", "--at", &yesterday_at("09:30")]);
+    assert!(err.contains("nothing to amend"), "{err}");
+
+    let err = failure(&dir, &["amend", "--at", "9h30", "--start-time", "08:00"]);
+    assert!(err.contains("invalid --at"), "{err}");
+
+    let err = failure(
+        &dir,
+        &[
+            "amend",
+            "--at",
+            &yesterday_at("12:00"),
+            "--start-time",
+            "08:00",
+        ],
+    );
+    assert!(err.contains("no interval or session contains"), "{err}");
+}
+
+#[test]
+fn delete_with_yes_removes_an_interval_or_discards_the_session() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    add(&dir, "dev", "09:00", "10:00");
+    add(&dir, "dev", "11:00", "12:00");
+
+    assert_eq!(
+        stdout(&dir, &["delete", "--at", &yesterday_at("09:15"), "--yes"]),
+        format!(
+            "Deleted acme/website/dev {} - {}\n",
+            shown("09:00:00"),
+            shown("10:00:00")
+        )
+    );
+    let raw = stdout(&dir, &["log", "--days", "2", "--raw"]);
+    assert!(!raw.contains(&shown("09:00:00")), "{raw}");
+    assert!(raw.contains(&shown("11:00:00")), "{raw}");
+
+    kt(&dir, &["in", "dev"]).success();
+    let out = stdout(&dir, &["delete", "--at", "now", "-y"]);
+    assert!(out.contains("discarded session"), "{out}");
+    assert_eq!(stdout(&dir, &["list"]), "  acme/website/dev\n");
+    let raw = stdout(&dir, &["log", "--days", "2", "--raw"]);
+    assert_eq!(raw.lines().count(), 1, "{raw}");
+}
+
+#[test]
+fn delete_without_a_terminal_or_yes_refuses_and_writes_nothing() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    add(&dir, "dev", "09:00", "10:00");
+    let before = log_lines(&dir);
+
+    let err = failure(&dir, &["delete", "--at", "last"]);
+
+    assert!(err.contains("--yes"), "{err}");
+    assert_eq!(log_lines(&dir), before);
+}
+
+#[test]
+fn a_moment_inside_an_overlap_fails_listing_both_periods() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    add(&dir, "dev", "09:00", "10:00");
+
+    // A merged log can hold an Overlap that no write would allow.
+    let path = dir.path().join("events.jsonl");
+    let log = std::fs::read_to_string(&path).unwrap();
+    let added: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    let data = &added["event"]["data"];
+    let start = data["start"].as_i64().unwrap();
+    let overlapping = serde_json::json!({
+        "v": 2, "id": "merged", "ts": 1000,
+        "event": {"type": "IntervalCreated", "data": {
+            "activity_id": data["activity_id"], "start": start + 1800, "end": start + 5400,
+        }},
+    });
+    std::fs::write(&path, format!("{log}{overlapping}\n")).unwrap();
+    let before = log_lines(&dir);
+
+    let err = failure(&dir, &["delete", "--at", &yesterday_at("09:45"), "--yes"]);
+
+    assert!(err.contains("overlap"), "{err}");
+    assert!(err.contains(&shown("09:00:00")), "{err}");
+    assert!(err.contains(&shown("09:30:00")), "{err}");
+    assert_eq!(log_lines(&dir), before);
+}
+
+#[test]
+fn after_correcting_the_last_closed_session_in_resumes_the_right_activity() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    kt(&dir, &["new", "acme/website/qa"]).success();
+    kt(&dir, &["new", "acme/website/ops"]).success();
+    kt(&dir, &["in", "dev"]).success();
+    kt(&dir, &["in", "qa"]).success();
+    kt(&dir, &["out"]).success();
+
+    kt(&dir, &["amend", "--at", "last", "--activity", "ops"]).success();
+    assert_eq!(stdout(&dir, &["in"]), "Punched in to acme/website/ops\n");
+    kt(&dir, &["delete", "--at", "now", "--yes"]).success();
+
+    kt(&dir, &["delete", "--at", "last", "--yes"]).success();
+    assert_eq!(stdout(&dir, &["in"]), "Punched in to acme/website/dev\n");
+}
+
+#[test]
+fn replay_skips_an_amend_of_a_deleted_interval_with_a_warning() {
+    let dir = tempdir().unwrap();
+    kt(&dir, &["new", "acme/website/dev"]).success();
+    add(&dir, "dev", "09:00", "10:00");
+    let path = dir.path().join("events.jsonl");
+    let log = std::fs::read_to_string(&path).unwrap();
+    let added: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    kt(&dir, &["delete", "--at", "last", "--yes"]).success();
+
+    let log = std::fs::read_to_string(&path).unwrap();
+    let data = &added["event"]["data"];
+    let amend = serde_json::json!({
+        "v": 2, "id": "late", "ts": 1000,
+        "event": {"type": "IntervalAmended", "data": {
+            "interval_id": added["id"], "activity_id": data["activity_id"],
+            "start": data["start"], "end": data["end"],
+        }},
+    });
+    std::fs::write(&path, format!("{log}{amend}\n")).unwrap();
+
+    let out = printed(&kt(&dir, &["log", "--days", "2", "--raw"]).success());
+
+    assert!(
+        out.contains("it amends an unknown or deleted interval"),
+        "{out}"
+    );
+    assert!(!out.contains(&shown("09:00:00")), "{out}");
+}
