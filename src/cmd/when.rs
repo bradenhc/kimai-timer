@@ -171,6 +171,15 @@ pub(super) fn combine_naive(at: NaiveDateTime) -> Result<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
+/// Fails unless `end` is after `start`, as every period of work with an end must be.
+///
+pub(super) fn require_end_after_start(start: DateTime<Utc>, end: DateTime<Utc>) -> Result<()> {
+    if end <= start {
+        bail!("end time must be after start time");
+    }
+    Ok(())
+}
+
 // -------------------------------------------------------------------------------------------------
 // END OF LOGIC - MODULE UNIT TESTS BELOW HERE
 // -------------------------------------------------------------------------------------------------

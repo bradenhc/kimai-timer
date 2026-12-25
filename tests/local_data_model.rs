@@ -415,9 +415,10 @@ fn paths_that_collide_on_replay_ignoring_case_share_one_row_and_marker() {
         .and_then(|rest| rest.split('"').next())
         .unwrap()
         .to_string();
-    log.push_str(&format!(
+    let renamed = format!(
         r#"{{"v":2,"id":"r1","ts":1000,"event":{{"type":"CustomerRenamed","data":{{"customer_id":"{globex}","name":"ACME"}}}}}}"#
-    ));
+    );
+    log.push_str(&renamed);
     log.push('\n');
     std::fs::write(&events, log).unwrap();
 
@@ -614,6 +615,13 @@ fn add_refuses_an_overlapping_interval() {
     );
 
     assert!(printed.contains("cannot add interval"), "{printed}");
+    // Each period is named the way `kt amend` and `kt delete` name it.
+    let named = format!(
+        "\n  - acme/website/dev {} - {}",
+        shown("09:00:00"),
+        shown("10:00:00")
+    );
+    assert!(printed.contains(&named), "{printed}");
     assert_eq!(log_lines(&dir), before);
 }
 

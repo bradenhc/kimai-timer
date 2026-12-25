@@ -7,13 +7,12 @@
 //! log. By default, future dates and times are restricted so accidental future entries cannot be
 //! created; pass `--future` to bypass this when pre-entering known events like PTO or holidays.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use chrono::Local;
 use clap::Parser;
 use colored::Colorize;
-use inquire::Select;
 
-use crate::cmd::{explain_overlap, when};
+use crate::cmd::{explain_overlap, pick_activity, when};
 use crate::store::{Archived, Store};
 
 /// Arguments for the `kt add` subcommand.
@@ -58,15 +57,7 @@ impl CommandAdd {
         let activity_id = if let Some(path) = self.path {
             store.resolve_activity(&path, Archived::Exclude)?
         } else {
-            let mut known = store.activities(Archived::Exclude);
-
-            if known.is_empty() {
-                bail!("no activities exist: create one with `kt new`");
-            }
-
-            let paths: Vec<String> = known.iter().map(|(_, p)| p.clone()).collect();
-            let chosen = Select::new("Activity?  ", paths).raw_prompt()?.index;
-            known.swap_remove(chosen).0
+            pick_activity(store, None)?
         };
         let activity_path = store.activity_path(&activity_id);
 
@@ -95,9 +86,7 @@ impl CommandAdd {
         let start = when::combine_date_time(start_date, &start_time)?;
         let end = when::combine_date_time(end_date, &end_time)?;
 
-        if end <= start {
-            bail!("end time must be after start time");
-        }
+        when::require_end_after_start(start, end)?;
 
         // Recorded times are never rounded (ADR-0002), so neither is the duration reported here.
         let duration = match store.add_interval(activity_id, start, end) {

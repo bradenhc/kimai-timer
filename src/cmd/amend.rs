@@ -14,10 +14,9 @@ use std::io::IsTerminal;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use clap::Parser;
-use inquire::Select;
 
 use crate::cmd::select::Selector;
-use crate::cmd::{describe_period, explain_overlap, when};
+use crate::cmd::{describe_period, explain_overlap, pick_activity, when};
 use crate::store::{ActivityId, Archived, Interval, Period, Store};
 
 /// A period's Local Activity, start and end (none for the open Local Session) after an Amend.
@@ -88,8 +87,9 @@ impl CommandAmend {
         };
 
         let after = if let (Period::Interval(interval), Some(end)) = (&period, end) {
-            if end <= start && (start, end) != (interval.start, interval.end) {
-                bail!("end time must be after start time");
+            // An empty Interval from a Punch Out in the same second can keep its times.
+            if (start, end) != (interval.start, interval.end) {
+                when::require_end_after_start(start, end)?;
             }
             if let Err(e) = store.amend_interval(&interval.id, activity_id.clone(), start, end) {
                 return Err(explain_overlap(store, e, "cannot amend interval", None));
@@ -154,21 +154,8 @@ impl CommandAmend {
     /// opening on the current value.
     ///
     fn prompted(&self, store: &Store, period: &Period) -> Result<Amended> {
-        let current = period.activity_id();
-        let mut known = store.activities(Archived::Exclude);
-        // The current Local Activity may be archived: offer it anyway, so it can be kept.
-        let cursor = if let Some(i) = known.iter().position(|(id, _)| id == current) {
-            i
-        } else {
-            known.insert(0, (current.clone(), store.activity_path(current)));
-            0
-        };
-        let paths: Vec<String> = known.iter().map(|(_, p)| p.clone()).collect();
-        let chosen = Select::new("Activity?  ", paths)
-            .with_starting_cursor(cursor)
-            .raw_prompt()?
-            .index;
-        let activity_id = known.swap_remove(chosen).0;
+        // The current Local Activity may be archived: it is offered anyway, so it can be kept.
+        let activity_id = pick_activity(store, Some(period.activity_id()))?;
 
         let now = Local::now();
         let start = self.prompt_moment("Start", period.start(), now)?;

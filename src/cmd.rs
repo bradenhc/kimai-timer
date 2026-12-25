@@ -44,8 +44,11 @@ use std::ops::RangeInclusive;
 use anyhow::{Error, Result, bail};
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use clap::{Args, ValueEnum};
+use inquire::Select;
 
-use crate::store::{Archived, Element, Interval, Kind, OverlapError, Period, Session, Store};
+use crate::store::{
+    ActivityId, Archived, Element, Interval, Kind, OverlapError, Period, Session, Store,
+};
 
 /// The format used to show a recorded time in local time.
 const LOCAL_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
@@ -106,6 +109,38 @@ impl Target {
     }
 }
 
+/// Asks the user to pick a Local Activity from those not archived, sorted by path ignoring case.
+///
+/// `current`, when given, is where the picker opens, and is offered even if it is archived, so it
+/// can be kept.
+///
+fn pick_activity(store: &Store, current: Option<&ActivityId>) -> Result<ActivityId> {
+    let mut known = store.activities(Archived::Exclude);
+
+    let cursor = match current {
+        Some(current) => {
+            if let Some(i) = known.iter().position(|(id, _)| id == current) {
+                i
+            } else {
+                known.insert(0, (current.clone(), store.activity_path(current)));
+                0
+            }
+        }
+        None => 0,
+    };
+
+    if known.is_empty() {
+        bail!("no activities exist: create one with `kt new`");
+    }
+
+    let paths: Vec<String> = known.iter().map(|(_, p)| p.clone()).collect();
+    let chosen = Select::new("Activity?  ", paths)
+        .with_starting_cursor(cursor)
+        .raw_prompt()?
+        .index;
+    Ok(known.swap_remove(chosen).0)
+}
+
 /// Names one period of work on a line: `<path> <start> - <end>`, in local time, with `now` as the
 /// end of the open Local Session.
 ///
@@ -118,42 +153,36 @@ fn describe_period(store: &Store, period: &Period) -> String {
     )
 }
 
-/// Lists periods of work one per line, in order of start, each with its Activity Path, start and
-/// end in local time. The open session, if given, is listed as running until now.
+/// Lists periods of work one per line, in order of start, each named as [`describe_period`] names
+/// it. The open session is tagged as such.
 ///
 /// Every period is named precisely, so the user can find each one to fix the Overlap with
 /// `kt amend` or `kt delete`.
 ///
-fn describe_periods(store: &Store, intervals: &[Interval], session: Option<&Session>) -> String {
-    let mut periods: Vec<(DateTime<Utc>, String)> = intervals
-        .iter()
-        .map(|i| {
-            let line = format!(
-                "{}: {} - {}",
-                store.activity_path(&i.activity_id),
-                local(i.start),
-                local(i.end)
-            );
-            (i.start, line)
-        })
-        .collect();
-
-    if let Some(s) = session {
-        let line = format!(
-            "{} (open session): {} - now",
-            store.activity_path(&s.activity_id),
-            local(s.start)
-        );
-        periods.push((s.start, line));
-    }
-
-    periods.sort_by_key(|(start, _)| *start);
+fn describe_periods(store: &Store, mut periods: Vec<Period>) -> String {
+    periods.sort_by_key(Period::start);
 
     let mut out = String::new();
-    for (_, line) in periods {
-        let _ = write!(out, "\n  - {line}");
+    for period in &periods {
+        let tag = if matches!(period, Period::Session(_)) {
+            " (open session)"
+        } else {
+            ""
+        };
+        let _ = write!(out, "\n  - {}{tag}", describe_period(store, period));
     }
     out
+}
+
+/// The periods an Overlap names: `intervals`, and the open `session` if given.
+///
+fn periods(intervals: &[Interval], session: Option<&Session>) -> Vec<Period> {
+    intervals
+        .iter()
+        .cloned()
+        .map(Period::Interval)
+        .chain(session.cloned().map(Period::Session))
+        .collect()
 }
 
 /// Turns a write refused for an Overlap into a message naming every period it would Overlap.
@@ -169,8 +198,7 @@ fn explain_overlap(store: &Store, err: Error, action: &str, hint: Option<&str>) 
     let mut message = format!("{action}: it overlaps recorded time:");
     message.push_str(&describe_periods(
         store,
-        &overlap.intervals,
-        overlap.session.as_ref(),
+        periods(&overlap.intervals, overlap.session.as_ref()),
     ));
     if let Some(hint) = hint {
         message.push('\n');
@@ -189,7 +217,7 @@ fn warn_overlaps(store: &Store, overlaps: &[Interval]) {
 
     tracing::warn!(
         "the session overlaps recorded time, which the report counts twice:{}",
-        describe_periods(store, overlaps, None)
+        describe_periods(store, periods(overlaps, None))
     );
 }
 

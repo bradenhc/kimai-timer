@@ -168,21 +168,12 @@ impl At {
                 match periods.len() {
                     0 => bail!("no interval or session contains {}", local(*at)),
                     1 => Ok(periods.remove(0)),
-                    _ => {
-                        let (mut intervals, mut session): (Vec<Interval>, _) = (Vec::new(), None);
-                        for period in periods {
-                            match period {
-                                Period::Interval(i) => intervals.push(i),
-                                Period::Session(s) => session = Some(s),
-                            }
-                        }
-                        bail!(
-                            "{} is inside an overlap: correct one of these periods at a moment \
-                             only it contains:{}",
-                            local(*at),
-                            describe_periods(store, &intervals, session.as_ref())
-                        )
-                    }
+                    _ => bail!(
+                        "{} is inside an overlap: correct one of these periods at a moment only \
+                         it contains:{}",
+                        local(*at),
+                        describe_periods(store, periods)
+                    ),
                 }
             }
         }
