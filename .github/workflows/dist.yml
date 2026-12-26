@@ -3,6 +3,7 @@
 name: Dist
 
 on:
+  pull_request:
   workflow_call:
 
 permissions:
@@ -10,6 +11,8 @@ permissions:
 
 jobs:
   dist:
+    # Ordinary PRs skip this to stay quick.
+    if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/v')
     name: ${{ matrix.target }}
     strategy:
       fail-fast: false

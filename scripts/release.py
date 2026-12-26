@@ -782,12 +782,11 @@ def publish(directory: Path | None) -> None:
     if release == "draft":
         # An earlier run stopped while uploading. Start over, since any file may be incomplete.
         todo.append(["gh", "release", "delete", tag, "--yes"])
+    # `gh` keeps the release a draft until every file is uploaded.
+    create = ["gh", "release", "create", tag, "--verify-tag", "--title", f"kt {tag}"]
+    create += ["--notes", notes, *map(str, archives)]
     if release != "public":
-        # `gh` keeps the release a draft until every file is uploaded.
-        todo.append(
-            ["gh", "release", "create", tag, "--verify-tag", "--title", f"kt {tag}"]
-            + ["--notes", notes, *map(str, archives)]
-        )
+        todo.append(create)
     if not todo:
         print(f"{tag} is already fully released.")
         return
@@ -804,10 +803,10 @@ def publish(directory: Path | None) -> None:
         if answer.strip().lower() not in ("y", "yes"):
             raise ReleaseError("Not confirmed, so nothing was released.")
     with tempfile.TemporaryDirectory() as temporary:
-        if archives and release != "public":
+        if archives:
             sums = Path(temporary, "SHA256SUMS")
             sums.write_text(checksums(archives), encoding="utf-8")
-            todo[-1].append(str(sums))
+            create.append(str(sums))
         for step in todo:
             run(*step)
     print(f"Released {tag}.")
@@ -822,8 +821,8 @@ def main() -> None:
         "--dry-run", action="store_true", help="check everything and show the changes only"
     )
     commands.add_parser("check", help="enforce the release rules on the current branch")
-    archive = commands.add_parser("dist", help="build and check the archive for one target")
-    archive.add_argument("target", choices=TARGETS)
+    building = commands.add_parser("dist", help="build and check the archive for one target")
+    building.add_argument("target", choices=TARGETS)
     publishing = commands.add_parser("publish", help="publish the release commit at HEAD")
     binaries = publishing.add_mutually_exclusive_group(required=True)
     binaries.add_argument(

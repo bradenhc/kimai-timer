@@ -61,8 +61,8 @@ CHANGELOG = """\
 [0.5.0]: https://github.com/acme/widget/releases/tag/v0.5.0
 """
 
-# Stands in for `gh`, `cargo`, `mise`, and `rustup`. A call whose command line starts with an entry of the
-# `failing` file fails.
+# Stands in for `gh`, `cargo`, `mise`, and `rustup`. A call whose command line starts with an entry
+# of the `failing` file fails.
 FAKE = """\
 #!{python}
 import json, os, re, sys
