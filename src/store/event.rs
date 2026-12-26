@@ -485,16 +485,20 @@ pub(crate) fn append_all(
         buf.push('\n');
     }
 
+    // Windows refuses to truncate through a handle opened for appending, so use a separate one.
+    if let Some(len) = truncate_to {
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_len(len))
+            .map_err(|e| anyhow!("failed to repair torn event log: {}: {e}", path.display()))?;
+    }
+
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| anyhow!("failed to open event log: {}: {e}", path.display()))?;
-
-    if let Some(len) = truncate_to {
-        file.set_len(len)
-            .map_err(|e| anyhow!("failed to repair torn event log: {}: {e}", path.display()))?;
-    }
 
     file.write_all(buf.as_bytes())
         .map_err(|e| anyhow!("failed to append to event log: {}: {e}", path.display()))?;

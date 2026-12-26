@@ -17,8 +17,23 @@ jobs:
         with:
           # The release check compares against `main` and looks at tags.
           fetch-depth: 0
-      - uses: jdx/mise-action@v2
+      - uses: jdx/mise-action@v5
       - uses: Swatinem/rust-cache@v2
       - run: mise run ci
       - run: mise run release:check
         if: github.event_name == 'pull_request'
+
+  # `ci` already runs the Rust tests on Linux.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # GitHub is short of ARM macOS runners, so use Intel until `macos-latest` is reliable again:
+        # https://github.com/actions/runner-images/issues/15291
+        os: [macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: mise run test:rust

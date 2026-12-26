@@ -23,11 +23,13 @@ description = "Format Rust, Markdown, TOML, and Python sources"
 run = ["cargo fmt", "dprint fmt", "ruff format scripts"]
 
 [tasks.test]
-description = "Run unit and integration tests"
-run = [
-  "cargo test",
-  "uv run --no-project --python '>=3.12' --with-requirements scripts/release.py --with pytest==9.2.0 --with pytest-xdist==3.9.0 pytest -q -n auto scripts",
-]
+description = "Run the Rust tests and the release script's tests"
+depends = ["test:rust"]
+run = "uv run --no-project --python '>=3.12' --with-requirements scripts/release.py --with pytest==9.2.0 --with pytest-xdist==3.9.0 pytest -q -n auto scripts"
+
+[tasks."test:rust"]
+description = "Run only the Rust unit and integration tests"
+run = "cargo test"
 
 [tasks.ci]
 description = "Run every check performed in CI"
