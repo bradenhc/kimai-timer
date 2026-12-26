@@ -37,3 +37,8 @@ jobs:
       - uses: jdx/mise-action@v5
       - uses: Swatinem/rust-cache@v2
       - run: mise run test:rust
+
+  # Ordinary PRs skip this to stay quick. CD builds the archives itself.
+  dist:
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/v')
+    uses: ./.github/workflows/dist.yml

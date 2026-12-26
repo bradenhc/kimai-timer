@@ -15,23 +15,36 @@ jobs:
     if: "startsWith(github.event.head_commit.message, 'chore(release): v')"
     uses: ./.github/workflows/ci.yml
 
+  dist:
+    if: "startsWith(github.event.head_commit.message, 'chore(release): v')"
+    uses: ./.github/workflows/dist.yml
+
   publish:
-    needs: ci
+    needs: [ci, dist]
     if: "startsWith(github.event.head_commit.message, 'chore(release): v')"
     runs-on: ubuntu-latest
     environment: release
     permissions:
       contents: write # Push the tag and create the GitHub release.
-      id-token: write # Prove to crates.io which workflow this is.
+      id-token: write # Prove to crates.io, and in attestations, which workflow this is.
+      attestations: write # Store the archives' build attestations.
     steps:
       - uses: actions/checkout@v4
         with:
           # Publishing checks that the commit is in the history of `main`, and looks at tags.
           fetch-depth: 0
       - uses: jdx/mise-action@v2
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: archive-*
+          path: target/archives
+          merge-multiple: true
+      - uses: actions/attest@v4
+        with:
+          subject-path: target/archives/*
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
-      - run: mise run release:publish
+      - run: mise run release:publish target/archives
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           GH_TOKEN: ${{ github.token }}

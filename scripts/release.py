@@ -5,23 +5,31 @@
 """Releases `kt`.
 
 One subcommand backs each `mise` task: `release` prepares a release branch and opens its PR,
-`check` enforces the release rules on the current branch, and `publish` publishes the release
-commit at HEAD. `Version` and `Changelog` hold the logic; everything outside the repository is
-reached through `git`, `gh`, `cargo`, `mise`, and the crates.io sparse index.
+`check` enforces the release rules on the current branch, `dist` builds the archive of prebuilt
+binaries for one target, and `publish` publishes the release commit at HEAD. `Version` and
+`Changelog` hold the logic, and `TARGETS` lists what is built; everything outside the repository is
+reached through `git`, `gh`, `cargo`, `mise`, `rustup`, and the crates.io sparse index.
 """
 
 import argparse
 import difflib
+import hashlib
 import http.client
 import json
 import os
+import platform
 import re
 import shlex
+import shutil
+import struct
 import subprocess
 import sys
+import tarfile
+import tempfile
 import tomllib
 import urllib.error
 import urllib.request
+import zipfile
 from dataclasses import dataclass
 from datetime import date
 from itertools import pairwise
@@ -34,6 +42,19 @@ from markdown_it.common.utils import normalizeReference
 
 # Overridden by the tests, which must not contact crates.io.
 INDEX_URL = os.environ.get("RELEASE_INDEX_URL", "https://index.crates.io")
+
+# Overridden by the tests, which must behave the same on every machine.
+HOST = os.environ.get("RELEASE_HOST", f"{sys.platform}-{platform.machine()}")
+
+# Every target that has a prebuilt binary, with its archive's extension. `dist.yml` lists the same
+# targets with their runners, and publishing fails if the two differ.
+TARGETS = {
+    "x86_64-unknown-linux-musl": ".tar.gz",
+    "aarch64-unknown-linux-musl": ".tar.gz",
+    "aarch64-apple-darwin": ".tar.gz",
+    "x86_64-apple-darwin": ".tar.gz",
+    "x86_64-pc-windows-msvc": ".zip",
+}
 
 MARKDOWN = MarkdownIt("commonmark").enable("table")
 
@@ -569,15 +590,149 @@ def check_release_branch(branch: str, version: Version) -> None:
         )
 
 
-def github_release_exists(tag: str) -> bool:
-    result = capture("gh", "release", "view", tag)
-    if result.returncode != 0 and "release not found" not in result.stderr:
-        raise ReleaseError(f"`gh release view {tag}` failed:\n{result.stderr.strip()}")
-    return result.returncode == 0
+def archive_folder(manifest: Manifest, target: str) -> str:
+    """The name of the folder inside a target's archive, which is also the archive's stem."""
+    return f"{manifest.name}-{manifest.version.tag}-{target}"
 
 
-def publish() -> None:
-    """Publish the release commit at HEAD, skipping whatever an earlier run already did."""
+def dist(target: str) -> None:
+    """Build and check the archive for `target`, and leave it in `target/dist`."""
+    manifest = Manifest.read()
+    folder = archive_folder(manifest, target)
+    binary = "kt.exe" if "windows" in target else "kt"
+    output = Path("target/dist", folder + TARGETS[target])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # Whatever happens next, don't leave an older build looking like this one.
+    output.unlink(missing_ok=True)
+
+    build = ["cargo", "build", "--release", "--locked", "--target", target]
+    build += ["--target-dir", "target"]
+    if target.endswith("-msvc"):
+        # The musl targets already link the C runtime statically.
+        flags = f'target.{target}.rustflags=["-Ctarget-feature=+crt-static"]'
+        build += ["--config", flags]
+    run("rustup", "target", "add", target)
+    run(*build)
+    with tempfile.TemporaryDirectory() as temporary:
+        packed, unpacked = Path(temporary, "packed"), Path(temporary, "unpacked")
+        contents = packed / folder
+        contents.mkdir(parents=True)
+        shutil.copy(Path("target", target, "release", binary), contents)
+        for name in ("README.md", "CHANGELOG.md", "LICENSE"):
+            shutil.copy(name, contents)
+        run(
+            *("cargo", "about", "generate", "--locked", "--fail", "--target", target),
+            *("--output-file", str(contents / "THIRD-PARTY-LICENSES"), "about.hbs"),
+        )
+        archive = Path(temporary, output.name)
+        pack(contents, archive)
+        unpack(archive, unpacked)
+        check_binary(unpacked / folder / binary, target, manifest.version)
+        shutil.move(archive, output)
+    print(f"Built {output}.")
+
+
+def pack(folder: Path, archive: Path) -> None:
+    """Pack `folder` into `archive`, as a zip or a tarball depending on its name."""
+    files = sorted(folder.iterdir())
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as package:
+            for file in files:
+                package.write(file, f"{folder.name}/{file.name}")
+        return
+
+    def portable(member: tarfile.TarInfo) -> tarfile.TarInfo:
+        # Leave out who built it, and don't depend on their umask.
+        member.uid = member.gid = 0
+        member.uname = member.gname = ""
+        member.mode = 0o755 if member.isdir() or Path(member.name).name == "kt" else 0o644
+        return member
+
+    with tarfile.open(archive, "w:gz") as package:
+        package.add(folder, folder.name, filter=portable)
+
+
+def unpack(archive: Path, directory: Path) -> None:
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as package:
+            package.extractall(directory)
+        # Zip files made here carry no permissions. Windows needs none, but the tests run elsewhere.
+        for binary in directory.glob("*/*.exe"):
+            binary.chmod(0o755)
+    else:
+        with tarfile.open(archive) as package:
+            package.extractall(directory, filter="data")
+
+
+def check_binary(binary: Path, target: str, version: Version) -> None:
+    """Fail unless `binary` runs and reports `version`.
+
+    An Intel Mac can build for Apple silicon but can't run the result, so there only the
+    architecture is checked.
+    """
+    if target == "aarch64-apple-darwin" and HOST == "darwin-x86_64":
+        # A 64-bit Mach-O file starts with its magic number and CPU type.
+        header = binary.read_bytes()[:8]
+        if header != struct.pack("<II", 0xFEEDFACF, 0x0100000C):
+            raise ReleaseError(f"{binary.name} is not an ARM64 macOS binary.")
+        print(f"Skipped running {binary.name}: it is built for ARM64, and this is an Intel Mac.")
+        return
+    try:
+        result = capture(str(binary), "--version")
+    except OSError as error:
+        raise ReleaseError(
+            f"{binary.name} for {target} does not run on this machine: {error}"
+        ) from error
+    if result.returncode != 0:
+        raise ReleaseError(
+            f"`{binary.name} --version` failed with exit code {result.returncode}:\n"
+            f"{result.stderr.strip()}"
+        )
+    if result.stdout.split()[-1:] != [str(version)]:
+        raise ReleaseError(
+            f"`{binary.name} --version` printed '{result.stdout.strip()}', but Cargo.toml has"
+            f" version {version}."
+        )
+
+
+def find_archives(directory: Path, manifest: Manifest) -> list[Path]:
+    """The archives under `directory`, which must be exactly those that a release needs."""
+    files = sorted((p for p in directory.rglob("*") if p.is_file()), key=lambda p: p.name)
+    found = [file.name for file in files]
+    expected = {archive_folder(manifest, target) + suffix for target, suffix in TARGETS.items()}
+    problems = {
+        "Missing": sorted(expected - set(found)),
+        "Unexpected": sorted(set(found) - expected),
+        "Found more than once": sorted({name for name in found if found.count(name) > 1}),
+    }
+    if any(problems.values()):
+        lines = [f"- {label}: {name}" for label, names in problems.items() for name in names]
+        raise ReleaseError(
+            f"{directory} must hold exactly one archive for each target:\n\n" + "\n".join(lines)
+        )
+    return files
+
+
+def checksums(files: list[Path]) -> str:
+    """The checksums of `files`, in the format of `sha256sum`."""
+    return "".join(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n" for f in files)
+
+
+def github_release_state(tag: str) -> str | None:
+    """Whether the GitHub release for `tag` is a "draft" or "public", or None without one."""
+    result = capture("gh", "release", "view", tag, "--json", "isDraft")
+    if result.returncode == 0:
+        return "draft" if json.loads(result.stdout)["isDraft"] else "public"
+    if "release not found" in result.stderr:
+        return None
+    raise ReleaseError(f"`gh release view {tag}` failed:\n{result.stderr.strip()}")
+
+
+def publish(directory: Path | None) -> None:
+    """Publish the release commit at HEAD, skipping whatever an earlier run already did.
+
+    `directory` holds the archives to attach to the GitHub release. None releases without binaries.
+    """
     in_ci = os.environ.get("GITHUB_ACTIONS") == "true"
     if not in_ci:
         require_main_checkout()
@@ -605,6 +760,12 @@ def publish() -> None:
     # Look everything up before the upload to crates.io, which can't be undone.
     tag = version.tag
     notes = read_changelog().notes(version)
+    archives = find_archives(directory, manifest) if directory else []
+    if not archives:
+        notes = (
+            "This release has no prebuilt binaries. Install it with"
+            f" `cargo install --locked {manifest.name}`.\n\n{notes}"
+        )
     if tag_commits(tag) - {commit}:
         raise ReleaseError(
             f"The tag {tag} already points to a different commit than HEAD ({commit[:7]}). Find out"
@@ -617,10 +778,15 @@ def publish() -> None:
     if not remote_refs(ref):
         # Pushing the commit itself needs no local tag, and leaves none behind on failure.
         todo.append(["git", "push", "origin", f"{commit}:{ref}"])
-    if not github_release_exists(tag):
+    release = github_release_state(tag)
+    if release == "draft":
+        # An earlier run stopped while uploading. Start over, since any file may be incomplete.
+        todo.append(["gh", "release", "delete", tag, "--yes"])
+    if release != "public":
+        # `gh` keeps the release a draft until every file is uploaded.
         todo.append(
             ["gh", "release", "create", tag, "--verify-tag", "--title", f"kt {tag}"]
-            + ["--notes", notes]
+            + ["--notes", notes, *map(str, archives)]
         )
     if not todo:
         print(f"{tag} is already fully released.")
@@ -629,14 +795,21 @@ def publish() -> None:
     if not in_ci:
         print(f"This will release {manifest.name} {version} from {commit[:7]}:\n")
         print("\n".join(f"- {' '.join(step[:3])}" for step in todo))
+        if not archives:
+            print("\nThe release will have no prebuilt binaries, and none can be added later.")
         try:
             answer = input("\nA version on crates.io can't be undone. Continue? [y/N] ")
         except EOFError:
             answer = ""
         if answer.strip().lower() not in ("y", "yes"):
             raise ReleaseError("Not confirmed, so nothing was released.")
-    for step in todo:
-        run(*step)
+    with tempfile.TemporaryDirectory() as temporary:
+        if archives and release != "public":
+            sums = Path(temporary, "SHA256SUMS")
+            sums.write_text(checksums(archives), encoding="utf-8")
+            todo[-1].append(str(sums))
+        for step in todo:
+            run(*step)
     print(f"Released {tag}.")
 
 
@@ -649,7 +822,20 @@ def main() -> None:
         "--dry-run", action="store_true", help="check everything and show the changes only"
     )
     commands.add_parser("check", help="enforce the release rules on the current branch")
-    commands.add_parser("publish", help="publish the release commit at HEAD")
+    archive = commands.add_parser("dist", help="build and check the archive for one target")
+    archive.add_argument("target", choices=TARGETS)
+    publishing = commands.add_parser("publish", help="publish the release commit at HEAD")
+    binaries = publishing.add_mutually_exclusive_group(required=True)
+    binaries.add_argument(
+        "archives",
+        nargs="?",
+        # Resolved now, because the script changes directory before using it.
+        type=lambda text: Path(text).absolute(),
+        help="a directory holding the archive for every target",
+    )
+    binaries.add_argument(
+        "--without-binaries", action="store_true", help="release without prebuilt binaries"
+    )
     args = parser.parse_args()
     try:
         os.chdir(git("rev-parse", "--show-toplevel"))
@@ -658,8 +844,10 @@ def main() -> None:
                 prepare(args.version, dry_run=args.dry_run)
             case "check":
                 check()
+            case "dist":
+                dist(args.target)
             case "publish":
-                publish()
+                publish(args.archives)
     except ReleaseError as error:
         sys.exit(f"error: {error}")
     except KeyboardInterrupt:

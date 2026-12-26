@@ -22,6 +22,8 @@ CI runs on every PR, on every push to `main`, and before a release is published:
 - **Linux** runs `mise run ci`. PRs also run `mise run release:check` (see
   [Releases](#releases)).
 - **macOS and Windows** run `mise run test:rust`.
+- **Release PRs** also build and check the [archives](#archives) for every
+  target.
 
 ## Before You Change Anything
 
@@ -45,6 +47,8 @@ that supersedes it.
 - `tests/` holds integration tests that run the `kt` binary.
 - `scripts/release.py` automates releases. Its tests sit next to it and run it
   against a temporary repository.
+- `about.toml` lists the licenses that dependencies may have, and `about.hbs`
+  lays out the notices that ship with the prebuilt binaries.
 
 ## Code Style
 
@@ -141,14 +145,38 @@ To release:
    `mise run ci`, and opens a PR titled `chore(release): vX.Y.Z`. Add
    `--dry-run` to see the changes without making them. If it stops partway, it
    prints the commands to continue or discard the release.
-3. Review the PR and merge it, keeping its title as the commit subject. Merging
-   is the only approval: the CD workflow runs CI on the merged commit, publishes
-   it to crates.io, then creates the `vX.Y.Z` tag and the GitHub release, with
-   the changelog section as its notes.
+3. Wait for the PR's checks, which build the archive for every target. CI can't
+   run the Apple silicon binary, so on an ARM Mac run
+   `mise run dist aarch64-apple-darwin` on the release branch. Do this before
+   merging: a published release can't be changed.
+4. Review the PR and merge it, keeping its title as the commit subject. Merging
+   is the only approval: the CD workflow runs CI on the merged commit, builds
+   the archives again, and attests them. It then publishes to crates.io, creates
+   the `vX.Y.Z` tag, and creates the GitHub release with the archives, their
+   `SHA256SUMS`, and the changelog section as its notes. If any archive fails to
+   build, nothing is published.
 
 If changes land on `main` while a release PR is open, they become part of the
 release. Update the branch and move their entries from `[Unreleased]` to the
 version's section.
+
+### Archives
+
+`mise run dist <target>` builds the archive for one target, checks it, and
+leaves it in `target/dist`. The targets are listed in `scripts/release.py`, and
+with their runners in `.github/workflows/dist.yml`.
+
+The archive holds `kt`, the README, the changelog, the license, and
+`THIRD-PARTY-LICENSES`, which `cargo-about` generates from the target's
+dependencies. The first run compiles `cargo-about`. A dependency whose license
+is not in `about.toml` fails the build: add the license there only if it allows
+distributing `kt` as we do.
+
+The check unpacks the archive and runs its `kt`, so build on a machine that can
+run the target. The exception is `aarch64-apple-darwin` on an Intel Mac, where
+the binary's architecture is checked instead. CI builds it that way while GitHub
+is
+[short of ARM macOS runners](https://github.com/actions/runner-images/issues/15291).
 
 ### Release Check
 
@@ -160,12 +188,25 @@ failure says how to fix it.
 ### When Publishing Fails
 
 Re-run the failed CD jobs. `mise run release:publish` skips whatever is already
-done, so it is safe to repeat.
+done and replaces a draft GitHub release left by a failed upload, so it is safe
+to repeat.
 
 If CD itself is broken, publish from your machine with your own `cargo login`
 and `gh auth login`. With the release commit checked out as `HEAD` of a clean
-`main`, run `mise run ci`, then `mise run release:publish`, which asks before it
-publishes.
+`main`:
+
+1. Run `mise run ci`.
+2. Download the archives that CD built for that commit:
+   `gh run download <run-id> --pattern 'archive-*' --dir target/archives`.
+3. Run `mise run release:publish target/archives`, which asks before it
+   publishes. It refuses to start unless the directory holds exactly one archive
+   for every target. If CD stopped before attesting them, the archives have no
+   attestation, and `gh attestation verify` fails for them.
+
+If there are no archives and the release can't wait, run
+`mise run release:publish --without-binaries` instead. The release notes then
+say that there are no prebuilt binaries. Releases are immutable, so binaries
+can't be added later: ship a new patch version to provide them.
 
 CD needs no stored crates.io token. It relies on a GitHub environment named
 `release`, limited to `main`, and on a trusted publisher for `kimai-timer` on

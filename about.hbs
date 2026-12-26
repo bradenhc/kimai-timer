@@ -1,0 +1,17 @@
+THIRD-PARTY LICENSES
+
+kt is distributed with the software listed below, under these licenses. The
+source code of each package is available at the address next to its name.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}: https://crates.io/crates/{{{crate.name}}}/{{{crate.version}}}
+{{/each}}
+--------------------------------------------------------------------------------
+
+{{{text}}}
+{{/each}}

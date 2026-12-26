@@ -1,9 +1,18 @@
 """`release.py publish`: publishing the release commit at HEAD."""
 
+import hashlib
+
 import pytest
 
 CI = {"GITHUB_ACTIONS": "true"}
 SUBJECT = "chore(release): v0.6.0 (#7)"
+ARCHIVES = [
+    "widget-v0.6.0-aarch64-apple-darwin.tar.gz",
+    "widget-v0.6.0-aarch64-unknown-linux-musl.tar.gz",
+    "widget-v0.6.0-x86_64-apple-darwin.tar.gz",
+    "widget-v0.6.0-x86_64-pc-windows-msvc.zip",
+    "widget-v0.6.0-x86_64-unknown-linux-musl.tar.gz",
+]
 
 
 def land(project, subject=SUBJECT):
@@ -20,6 +29,16 @@ def commit(project):
     return land(project)
 
 
+@pytest.fixture
+def archives(tmp_path):
+    """A directory with every archive that a 0.6.0 release needs."""
+    directory = tmp_path / "archives"
+    directory.mkdir()
+    for name in ARCHIVES:
+        (directory / name).write_text(f"contents of {name}")
+    return directory
+
+
 def tag_on_remote(project):
     return project.remote_refs().get("refs/tags/v0.6.0")
 
@@ -28,77 +47,166 @@ def uploads(project):
     return [c for c in project.calls if c[:2] == ["cargo", "publish"] and "--dry-run" not in c]
 
 
-def test_publishes_from_scratch(project, commit):
-    result = project.run("publish", **CI)
+def test_publishes_from_scratch(project, archives, commit):
+    result = project.run("publish", archives, **CI)
     assert result.returncode == 0, result.stderr
     assert uploads(project) == [["cargo", "publish", "--locked"]]
     assert tag_on_remote(project) == commit
     [create] = [c for c in project.calls if c[:3] == ["gh", "release", "create"]]
-    assert create[3] == "v0.6.0"
     assert create[create.index("--title") + 1] == "kt v0.6.0"
-    assert create[create.index("--notes") + 1] == (
-        "### Added\n\n- A new thing that is described on two lines.\n"
+    release = project.releases["v0.6.0"]
+    assert not release["draft"]
+    assert release["notes"] == "### Added\n\n- A new thing that is described on two lines.\n"
+
+
+def test_attaches_every_archive_with_checksums(project, archives, commit):
+    result = project.run("publish", archives, **CI)
+    assert result.returncode == 0, result.stderr
+    files = project.releases["v0.6.0"]["files"]
+    assert sorted(files) == ["SHA256SUMS", *ARCHIVES]
+    assert files["SHA256SUMS"] == "".join(
+        f"{hashlib.sha256(files[name].encode()).hexdigest()}  {name}\n" for name in ARCHIVES
     )
 
 
-def test_accepts_a_subject_without_a_pr_number(project):
+def test_finds_archives_in_subdirectories(project, archives, commit):
+    """`gh run download` puts each archive in its own directory."""
+    for name in ARCHIVES:
+        (archives / f"dir-{name}").mkdir()
+        (archives / name).rename(archives / f"dir-{name}" / name)
+    result = project.run("publish", archives, **CI)
+    assert result.returncode == 0, result.stderr
+    assert sorted(project.releases["v0.6.0"]["files"]) == ["SHA256SUMS", *ARCHIVES]
+
+
+def remove_one(archives):
+    (archives / ARCHIVES[0]).unlink()
+    return ARCHIVES[0]
+
+
+def add_one(archives):
+    (archives / "widget-v0.6.0-sparc-sun-solaris.tar.gz").touch()
+    return "widget-v0.6.0-sparc-sun-solaris.tar.gz"
+
+
+def use_another_version(archives):
+    (archives / ARCHIVES[0]).rename(archives / ARCHIVES[0].replace("0.6.0", "0.5.0"))
+    return ARCHIVES[0].replace("0.6.0", "0.5.0")
+
+
+def duplicate_one(archives):
+    (archives / "again").mkdir()
+    (archives / "again" / ARCHIVES[0]).touch()
+    return ARCHIVES[0]
+
+
+def remove_all(archives):
+    for name in ARCHIVES:
+        (archives / name).unlink()
+    archives.rmdir()
+    return ARCHIVES[-1]
+
+
+@pytest.mark.parametrize(
+    "arrange", [remove_one, add_one, use_another_version, duplicate_one, remove_all]
+)
+def test_refuses_the_wrong_archives(project, archives, commit, arrange):
+    named = arrange(archives)
+    before = project.snapshot()
+    result = project.run("publish", archives, **CI)
+    assert result.returncode == 1
+    assert named in result.stderr
+    assert project.snapshot() == before
+    assert uploads(project) == []
+
+
+def test_refuses_to_guess_when_there_are_no_archives(project, commit):
+    result = project.run("publish", **CI)
+    assert result.returncode != 0
+    assert "--without-binaries" in result.stderr
+    assert uploads(project) == []
+
+
+def test_publishes_without_binaries_when_asked(project, commit):
+    result = project.run("publish", "--without-binaries", **CI)
+    assert result.returncode == 0, result.stderr
+    release = project.releases["v0.6.0"]
+    assert release["files"] == {}
+    assert "no prebuilt binaries" in release["notes"]
+    assert "- A new thing that is described on two lines.\n" in release["notes"]
+
+
+def test_replaces_a_draft_left_by_a_failed_upload(project, archives, commit):
+    project.fail("upload")
+    assert project.run("publish", archives, **CI).returncode == 1
+    assert project.releases["v0.6.0"]["draft"]
+    project.fail()
+    result = project.run("publish", archives, **CI)
+    assert result.returncode == 0, result.stderr
+    assert not project.releases["v0.6.0"]["draft"]
+    assert sorted(project.releases["v0.6.0"]["files"]) == ["SHA256SUMS", *ARCHIVES]
+    assert tag_on_remote(project) == commit
+    assert len(uploads(project)) == 1
+
+
+def test_accepts_a_subject_without_a_pr_number(project, archives):
     commit = land(project, "chore(release): v0.6.0")
-    assert project.run("publish", **CI).returncode == 0
+    assert project.run("publish", archives, **CI).returncode == 0
     assert tag_on_remote(project) == commit
 
 
-def test_publishes_the_release_commit_after_main_moves_on(project, commit):
+def test_publishes_the_release_commit_after_main_moves_on(project, archives, commit):
     project.commit("feat: more", push=True)
     project.git("switch", "--quiet", "--detach", commit)
-    assert project.run("publish", **CI).returncode == 0
+    assert project.run("publish", archives, **CI).returncode == 0
     assert tag_on_remote(project) == commit
 
 
-def test_does_nothing_when_everything_exists(project, commit):
-    assert project.run("publish", **CI).returncode == 0
+def test_does_nothing_when_everything_exists(project, archives, commit):
+    assert project.run("publish", archives, **CI).returncode == 0
     before = project.snapshot()
-    result = project.run("publish", **CI)
+    result = project.run("publish", archives, **CI)
     assert result.returncode == 0, result.stderr
     assert project.snapshot() == before
     assert len(uploads(project)) == 1
 
 
 @pytest.mark.parametrize("step", ["gh release create", "cargo publish"])
-def test_resumes_after_a_failure(project, commit, step):
+def test_resumes_after_a_failure(project, archives, commit, step):
     project.fail(step)
-    assert project.run("publish", **CI).returncode == 1
-    assert project.releases == []
+    assert project.run("publish", archives, **CI).returncode == 1
+    assert project.releases == {}
     project.fail()
-    result = project.run("publish", **CI)
+    result = project.run("publish", archives, **CI)
     assert result.returncode == 0, result.stderr
     assert project.published == ["0.5.0", "0.6.0"]
     assert tag_on_remote(project) == commit
-    assert project.releases == ["v0.6.0"]
+    assert list(project.releases) == ["v0.6.0"]
 
 
-def test_failed_upload_creates_no_tag(project, commit):
+def test_failed_upload_creates_no_tag(project, archives, commit):
     project.fail("cargo publish")
-    assert project.run("publish", **CI).returncode == 1
+    assert project.run("publish", archives, **CI).returncode == 1
     assert tag_on_remote(project) is None
 
 
-def test_resumes_when_only_crates_io_succeeded(project, commit):
+def test_resumes_when_only_crates_io_succeeded(project, archives, commit):
     project.publish("0.6.0")
-    assert project.run("publish", **CI).returncode == 0
+    assert project.run("publish", archives, **CI).returncode == 0
     assert uploads(project) == []
     assert tag_on_remote(project) == commit
-    assert project.releases == ["v0.6.0"]
+    assert list(project.releases) == ["v0.6.0"]
 
 
-def test_reuses_an_annotated_tag_on_the_release_commit(project, commit):
+def test_reuses_an_annotated_tag_on_the_release_commit(project, archives, commit):
     project.git("tag", "-a", "v0.6.0", "-m", "v0.6.0")
     project.git("push", "--quiet", "origin", "v0.6.0")
     project.git("tag", "-d", "v0.6.0")
     before = tag_on_remote(project)
-    result = project.run("publish", **CI)
+    result = project.run("publish", archives, **CI)
     assert result.returncode == 0, result.stderr
     assert tag_on_remote(project) == before
-    assert project.releases == ["v0.6.0"]
+    assert list(project.releases) == ["v0.6.0"]
 
 
 def tag_elsewhere_on_remote(project):
@@ -148,43 +256,43 @@ def github_down(project):
     ],
 )
 @pytest.mark.parametrize("env", [CI, {}], ids=["ci", "local"])
-def test_refuses_without_publishing(project, commit, arrange, message, env):
+def test_refuses_without_publishing(project, archives, commit, arrange, message, env):
     arrange(project)
     before = project.snapshot()
-    result = project.run("publish", stdin="y\n", **env)
+    result = project.run("publish", archives, stdin="y\n", **env)
     assert result.returncode == 1
     assert message in result.stderr
     assert project.snapshot() == before
     assert uploads(project) == []
 
 
-def test_local_publish_goes_ahead_once_confirmed(project, commit):
-    result = project.run("publish", stdin="y\n")
+def test_local_publish_goes_ahead_once_confirmed(project, archives, commit):
+    result = project.run("publish", archives, stdin="y\n")
     assert result.returncode == 0, result.stderr
     assert project.published == ["0.5.0", "0.6.0"]
     assert tag_on_remote(project) == commit
 
 
 @pytest.mark.parametrize("answer", ["n\n", "\n", ""])
-def test_local_publish_stops_unless_confirmed(project, commit, answer):
+def test_local_publish_stops_unless_confirmed(project, archives, commit, answer):
     before = project.snapshot()
-    result = project.run("publish", stdin=answer)
+    result = project.run("publish", archives, stdin=answer)
     assert result.returncode == 1
     assert "0.6.0" in result.stdout
     assert project.snapshot() == before
 
 
-def test_local_publish_needs_main_checked_out(project, commit):
+def test_local_publish_needs_main_checked_out(project, archives, commit):
     project.git("switch", "--quiet", "-c", "other")
-    result = project.run("publish", stdin="y\n")
+    result = project.run("publish", archives, stdin="y\n")
     assert result.returncode == 1
     assert "git switch main" in result.stderr
     assert uploads(project) == []
 
 
-def test_local_publish_needs_a_clean_tree(project, commit):
+def test_local_publish_needs_a_clean_tree(project, archives, commit):
     project.write("stray.txt", "stray")
-    result = project.run("publish", stdin="y\n")
+    result = project.run("publish", archives, stdin="y\n")
     assert result.returncode == 1
     assert "stray.txt" in result.stderr
     assert uploads(project) == []
