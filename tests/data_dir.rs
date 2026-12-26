@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Braden Hitchcock - MIT License (see LICENSE file for details)
 
-//! Integration test verifying that `--data-dir` routes the event log to the specified directory
-//! and that a full punch-in/punch-out lifecycle records what the log command reports.
+//! Integration test verifying that `--data-dir` and `KT_DATA_DIR` route the event log to the
+//! specified directory and that a full punch-in/punch-out lifecycle records what the log command
+//! reports.
 
 use assert_cmd::Command;
 use tempfile::{TempDir, tempdir};
@@ -19,6 +20,20 @@ fn data_dir_flag_routes_store_to_custom_path() {
     let dir = tempdir().unwrap();
 
     kt(&dir, &["new", "acme/website/dev"]).success();
+
+    assert!(dir.path().join("events.jsonl").exists());
+}
+
+#[test]
+fn data_dir_variable_routes_store_to_custom_path() {
+    let dir = tempdir().unwrap();
+
+    Command::cargo_bin("kt")
+        .unwrap()
+        .env("KT_DATA_DIR", dir.path())
+        .args(["new", "acme/website/dev"])
+        .assert()
+        .success();
 
     assert!(dir.path().join("events.jsonl").exists());
 }

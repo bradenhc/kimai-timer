@@ -79,3 +79,24 @@ pub(crate) fn ensure_parent_dir(p: &Path) -> Result<()> {
         )
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derived_path_is_in_the_platform_data_directory() {
+        let path = store_path("events.jsonl", &StoreRoot::derived()).unwrap();
+
+        let expected = if cfg!(target_os = "windows") {
+            "hitchcock/kimai-timer/data/events.jsonl"
+        } else if cfg!(target_os = "macos") {
+            "Library/Application Support/codes.hitchcock.kimai-timer/events.jsonl"
+        } else {
+            "kimai-timer/events.jsonl"
+        };
+
+        assert!(path.is_absolute(), "{}", path.display());
+        assert!(path.ends_with(expected), "{}", path.display());
+    }
+}

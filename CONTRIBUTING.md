@@ -12,11 +12,16 @@ release script needs. Every task lives in `mise.toml` (`mise tasks` lists them):
 
 - `cargo check` for a fast compile check while iterating
 - `mise run fmt` formats Rust, Markdown, TOML, and Python
-- `mise run test` runs unit and integration tests, and the release script's
-  tests
-- `mise run ci` runs every check CI runs: formatting, clippy with `-D warnings`,
-  `ruff`, tests, and a build. PRs also run `mise run release:check` (see
-  [Releases](#releases))
+- `mise run test:rust` runs only the Rust unit and integration tests
+- `mise run test` runs the Rust tests and the release script's tests
+- `mise run ci` runs every check: formatting, clippy with `-D warnings`, `ruff`,
+  tests, and a build
+
+CI runs on every PR, on every push to `main`, and before a release is published:
+
+- **Linux** runs `mise run ci`. PRs also run `mise run release:check` (see
+  [Releases](#releases)).
+- **macOS and Windows** run `mise run test:rust`.
 
 ## Before You Change Anything
 
@@ -58,8 +63,8 @@ that supersedes it.
 2. Write the change with tests.
 3. Add an entry to `CHANGELOG.md` if users will notice the change (see
    [Changelog](#changelog)).
-4. Run `mise run fmt`, then `mise run ci`. It must pass; CI runs the same task
-   on every PR, plus `mise run release:check`.
+4. Run `mise run fmt`, then `mise run ci`. It must pass. CI also runs the Rust
+   tests on macOS and Windows, so keep paths and line endings portable.
 5. Commit following [Commit Messages](#commit-messages) and open a PR against
    `main`. Title it like a commit subject: a short Conventional Commit line,
    ideally 50 characters or fewer. Fill in the PR template.

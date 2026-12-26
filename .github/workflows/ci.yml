@@ -22,3 +22,16 @@ jobs:
       - run: mise run ci
       - run: mise run release:check
         if: github.event_name == 'pull_request'
+
+  # `ci` already runs the Rust tests on Linux.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - uses: Swatinem/rust-cache@v2
+      - run: mise run test:rust
