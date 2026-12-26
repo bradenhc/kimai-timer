@@ -44,6 +44,13 @@ description = "Check that the current branch follows the release rules"
 run = "uv run scripts/release.py check"
 
 [tasks."release:publish"]
-description = "Publish the release commit at HEAD (CD runs this)"
+description = "Publish the release commit at HEAD (CD runs this): mise run release:publish <archives-dir | --without-binaries>"
 raw = true
 run = "uv run scripts/release.py publish"
+
+[tasks.dist]
+description = "Build and check the release archive for one target: mise run dist <target>"
+# Only this task needs it. There is no prebuilt cargo-about for Intel Macs, so compile it. Without
+# the `cli` feature, `cargo install` succeeds but installs no binary.
+tools = { "cargo:cargo-about" = { version = "0.9.3", features = "cli" } }
+run = "uv run scripts/release.py dist"

@@ -1,7 +1,7 @@
 """A temporary project for running `release.py` the way a maintainer or CI does.
 
-Git is real, with a local bare repository as the remote. `gh`, `cargo`, and `mise` are fakes that
-record their calls, and a local HTTP server stands in for the crates.io index.
+Git is real, with a local bare repository as the remote. `gh`, `cargo`, `mise`, and `rustup` are
+fakes that record their calls, and a local HTTP server stands in for the crates.io index.
 """
 
 import json
@@ -61,8 +61,8 @@ CHANGELOG = """\
 [0.5.0]: https://github.com/acme/widget/releases/tag/v0.5.0
 """
 
-# Stands in for `gh`, `cargo`, and `mise`. A call whose command line starts with an entry of the
-# `failing` file fails.
+# Stands in for `gh`, `cargo`, `mise`, and `rustup`. A call whose command line starts with an entry
+# of the `failing` file fails.
 FAKE = """\
 #!{python}
 import json, os, re, sys
@@ -85,12 +85,39 @@ if call[:2] == ["cargo", "publish"] and "--dry-run" not in call:
     version = re.search('^version = "(.*?)"', Path("Cargo.toml").read_text(), re.M)[1]
     with (state / "index").open("a") as index:
         index.write(json.dumps({{"name": "widget", "vers": version}}) + "\\n")
-releases = state / "releases"
-if call[:3] == ["gh", "release", "view"] and call[3] not in releases.read_text().split():
-    sys.exit("release not found")
-if call[:3] == ["gh", "release", "create"]:
-    with releases.open("a") as file:
-        file.write(call[3] + "\\n")
+if call[:2] == ["cargo", "build"]:
+    target = args[args.index("--target") + 1]
+    directory = Path(args[args.index("--target-dir") + 1], target, "release")
+    directory.mkdir(parents=True, exist_ok=True)
+    binary = directory / ("kt.exe" if "windows" in target else "kt")
+    binary.write_bytes((state / "binary").read_bytes())
+    binary.chmod(0o755)
+if call[:3] == ["cargo", "about", "generate"]:
+    target = args[args.index("--target") + 1]
+    Path(args[args.index("--output-file") + 1]).write_text(f"licenses for {{target}}\\n")
+if call[:2] == ["gh", "release"]:
+    releases = json.loads((state / "releases").read_text())
+    action, tag = call[2:4]
+    save = lambda: (state / "releases").write_text(json.dumps(releases))
+    if action != "create" and tag not in releases:
+        sys.exit("release not found")
+    if action == "view":
+        print(json.dumps({{"isDraft": releases[tag]["draft"]}}))
+    if action == "delete":
+        del releases[tag]
+        save()
+    if action == "create":
+        if tag in releases:
+            sys.exit(f"a release with the same tag name already exists: {{tag}}")
+        # Like the real one: create a draft, upload the files, then make it public.
+        options = args.index("--notes") + 2
+        releases[tag] = {{"draft": True, "notes": args[options - 1], "files": {{}}}}
+        save()
+        if "upload" in (state / "failing").read_text().split():
+            sys.exit("upload: made to fail")
+        files = {{Path(f).name: Path(f).read_text() for f in args[options:]}}
+        releases[tag] |= {{"draft": False, "files": files}}
+        save()
 """
 
 
@@ -148,6 +175,10 @@ class Project:
         """Make every later call that starts with one of `commands` fail."""
         (self.state / "failing").write_text("".join(f"{command}\n" for command in commands))
 
+    def build_as(self, binary: bytes) -> None:
+        """Make every later build produce `binary`."""
+        (self.state / "binary").write_bytes(binary)
+
     def publish(self, version: str) -> None:
         """Put `version` on the stand-in for crates.io."""
         with (self.state / "index").open("a") as index:
@@ -162,8 +193,9 @@ class Project:
         return [json.loads(line)["vers"] for line in lines]
 
     @property
-    def releases(self) -> list[str]:
-        return (self.state / "releases").read_text().split()
+    def releases(self) -> dict[str, dict]:
+        """The GitHub releases by tag, each with its `draft` state, `notes`, and `files`."""
+        return json.loads((self.state / "releases").read_text())
 
     @property
     def calls(self) -> list[list[str]]:
@@ -194,10 +226,12 @@ def template(tmp_path_factory) -> Path:
     bin_dir, state = root / "bin", root / "state"
     bin_dir.mkdir()
     state.mkdir()
-    for name in ("calls", "failing", "releases"):
+    for name in ("calls", "failing"):
         (state / name).touch()
+    (state / "releases").write_text("{}")
     (state / "index").write_text('{"name": "widget", "vers": "0.5.0"}\n')
-    for tool in ("gh", "cargo", "mise"):
+    (state / "binary").write_text("#!/bin/sh\necho widget 0.5.0\n")
+    for tool in ("gh", "cargo", "mise", "rustup"):
         (bin_dir / tool).write_text(FAKE.format(python=sys.executable))
         (bin_dir / tool).chmod(0o755)
     (root / "gitconfig").write_text(
@@ -209,6 +243,9 @@ def template(tmp_path_factory) -> Path:
     project.write("Cargo.toml", MANIFEST)
     project.write("Cargo.lock", LOCKFILE)
     project.write("CHANGELOG.md", CHANGELOG)
+    project.write("README.md", "# Widget\n")
+    project.write("LICENSE", "Do as you like.\n")
+    project.write(".gitignore", "/target\n")
     project.commit("feat: start")
     project.git("tag", "v0.5.0")
     # Relative, so that a copy of the directory uses its own remote.

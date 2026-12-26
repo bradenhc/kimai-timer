@@ -12,6 +12,76 @@ based on the local event log.
 
 ## Installation
 
+### With `cargo binstall`
+
+[`cargo binstall`](https://github.com/cargo-bins/cargo-binstall) installs a
+prebuilt `kt` without compiling it:
+
+```sh
+cargo binstall kimai-timer
+```
+
+### Manual Download
+
+Releases after v0.6.0 have a prebuilt `kt` for each of these targets, attached
+to the
+[latest release](https://github.com/bradenhc/kimai-timer/releases/latest):
+
+| System               | Target                       | Archive   |
+| -------------------- | ---------------------------- | --------- |
+| Linux, x86-64        | `x86_64-unknown-linux-musl`  | `.tar.gz` |
+| Linux, ARM64         | `aarch64-unknown-linux-musl` | `.tar.gz` |
+| macOS, Apple silicon | `aarch64-apple-darwin`       | `.tar.gz` |
+| macOS, Intel         | `x86_64-apple-darwin`        | `.tar.gz` |
+| Windows, x86-64      | `x86_64-pc-windows-msvc`     | `.zip`    |
+
+The Linux binaries run on any distribution. On Linux or macOS, set `VERSION` to
+the latest release's version and `TARGET` to your system's target, then download
+and unpack the archive:
+
+```sh
+VERSION=X.Y.Z
+TARGET=x86_64-unknown-linux-musl
+NAME="kimai-timer-v$VERSION-$TARGET"
+URL="https://github.com/bradenhc/kimai-timer/releases/download/v$VERSION"
+
+curl -fLO "$URL/$NAME.tar.gz"
+curl -fLO "$URL/SHA256SUMS"
+tar -xzf "$NAME.tar.gz"
+```
+
+Then move `kt` from the new folder to a directory on your `PATH`, such as
+`/usr/local/bin`. On Windows, download the `.zip`, unpack it, and move `kt.exe`
+the same way.
+
+To detect a corrupt download, compare the archive with `SHA256SUMS`:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS         # Linux
+shasum -a 256 --check --ignore-missing SHA256SUMS     # macOS
+```
+
+To verify that this repository's release workflow built the archive, use the
+[GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify "$NAME.tar.gz" --repo bradenhc/kimai-timer
+```
+
+macOS may refuse to open a `kt` that you downloaded with a browser, because the
+binary is not notarized by Apple. Once you have verified the archive, remove the
+mark that the browser left on it:
+
+```sh
+xattr -d com.apple.quarantine kt
+```
+
+Downloads made with `curl` are not marked.
+
+### From Source
+
+With a Rust toolchain, compile the latest release from crates.io:
+
 ```sh
 cargo install --locked kimai-timer
 ```

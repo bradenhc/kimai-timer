@@ -1,0 +1,6 @@
+# Which licenses may be distributed with the prebuilt binaries. `mise run dist` fails on any other,
+# and writes the notices of those it finds to THIRD-PARTY-LICENSES. Where a dependency offers a
+# choice, the first match in this list applies.
+accepted = ["MIT", "Apache-2.0", "Unicode-3.0", "MPL-2.0"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

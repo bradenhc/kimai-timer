@@ -1,0 +1,47 @@
+# Builds and checks the archive for every target. Release PRs run it as a check, and CD runs it
+# again on the merged commit to get the files it publishes.
+name: Dist
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  dist:
+    # Ordinary PRs skip this to stay quick.
+    if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/v')
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # `TARGETS` in `scripts/release.py` lists the same targets.
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          # Cross-compiled, and so not run, while GitHub is short of ARM macOS runners. Go back to
+          # `macos-15` once that is over: https://github.com/actions/runner-images/issues/15291
+          - target: aarch64-apple-darwin
+            os: macos-15-intel
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v5
+      - run: mise run dist ${{ matrix.target }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: archive-${{ matrix.target }}
+          path: target/dist/*
+          if-no-files-found: error
+          # The archive is already compressed.
+          compression-level: 0
+          # Let a re-run replace the file from an earlier attempt.
+          overwrite: true
